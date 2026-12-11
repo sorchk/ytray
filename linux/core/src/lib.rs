@@ -4,6 +4,8 @@ extern crate self as ytray_core;
 pub const PLATFORM: &str = "linux";
 
 pub mod diagnostics;
+pub mod identity;
+pub mod instances;
 pub mod paths;
 pub mod settings;
 
