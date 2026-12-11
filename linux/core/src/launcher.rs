@@ -24,12 +24,6 @@ use anyhow::{bail, Result};
 use crate::identity;
 use crate::runtime::discovery::BrowserKind;
 
-// The brief of Task 8 keeps the five tests in one test module that starts
-// with `use super::*;` and calls `allocate_debug_port` directly, so the port
-// allocator is re-exported here. The function itself lives in
-// `crate::process`, next to the spawn and stop helpers.
-pub use crate::process::allocate_debug_port;
-
 /// The command line prefixes a user may not add through the custom flags.
 ///
 /// The list is the one of the macOS `LaunchSettings.blockedCustomPrefixes`
@@ -368,6 +362,12 @@ fn has_valid_scheme(target: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The brief of Task 8 keeps the five tests in one test module that calls
+    // `allocate_debug_port` directly. The function lives in `crate::process`,
+    // next to the spawn and stop helpers, and is imported here for the tests
+    // only: the crate does not publish a second path to it.
+    use crate::process::allocate_debug_port;
+
     fn base_input() -> LaunchArgsInput {
         LaunchArgsInput {
             profile_path: PathBuf::from("/tmp/profile"),

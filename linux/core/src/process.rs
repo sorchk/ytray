@@ -9,7 +9,7 @@
 //! The differences to the macOS implementation are documented on the
 //! functions that carry them.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -34,6 +34,13 @@ pub struct BrowserProcess {
     pub child: Child,
 }
 
+/// The upper bound of the wait for a browser that was killed.
+///
+/// A `SIGKILL` cannot be caught, blocked or ignored, so the browser leaves
+/// right away. The bound is here for the case in which the kernel does not
+/// deliver the signal at all: the wait must never hang forever.
+const KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The diagnostic log of the process handling.
 ///
 /// The macOS `DiagnosticLog` is a global singleton, and the pinned signature
@@ -41,7 +48,25 @@ pub struct BrowserProcess {
 /// same shape: the log lives in the log directory of the application.
 fn diagnostic_log() -> &'static DiagnosticLog {
     static LOG: OnceLock<DiagnosticLog> = OnceLock::new();
-    LOG.get_or_init(|| DiagnosticLog::new(AppPaths::from_env().logs_dir))
+    LOG.get_or_init(|| DiagnosticLog::new(diagnostic_log_root()))
+}
+
+/// The root directory of the diagnostic log.
+///
+/// The production build writes into the log directory of the application
+/// (`~/.local/share/ytray/logs`). The test build writes into a directory of
+/// the temporary directory that belongs to this process alone, so that a test
+/// run never creates files in the home of the user and the parallel tests do
+/// not tread on each other.
+fn diagnostic_log_root() -> PathBuf {
+    #[cfg(not(test))]
+    {
+        AppPaths::from_env().logs_dir
+    }
+    #[cfg(test)]
+    {
+        std::env::temp_dir().join(format!("ytray-test-logs-{}", std::process::id()))
+    }
 }
 
 /// Reserve a debugging port of the loopback interface.
@@ -174,7 +199,14 @@ pub async fn stop_browser(process: &mut BrowserProcess, timeout: Duration) -> Re
         return Ok(());
     }
 
-    send_signal(pid, libc::SIGTERM);
+    if let Err(error) = send_signal(pid, libc::SIGTERM) {
+        // A signal that cannot be delivered is not fatal: the process is
+        // most likely gone already, and the loop below collects it.
+        diagnostic_log().error(
+            "instance.stop",
+            format!("signal failed; pid={pid}; signal=SIGTERM; error={error}"),
+        );
+    }
 
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
@@ -192,8 +224,32 @@ pub async fn stop_browser(process: &mut BrowserProcess, timeout: Duration) -> Re
     }
 
     // The browser ignored the polite request.
-    send_signal(pid, libc::SIGKILL);
-    process.child.wait().await?;
+    if let Err(error) = send_signal(pid, libc::SIGKILL) {
+        diagnostic_log().error(
+            "instance.stop",
+            format!("signal failed; pid={pid}; signal=SIGKILL; error={error}"),
+        );
+    }
+    // The wait is bounded: a browser that does not leave even after the
+    // `SIGKILL` must not hang the caller forever.
+    match tokio::time::timeout(KILL_WAIT_TIMEOUT, process.child.wait()).await {
+        Ok(result) => {
+            result?;
+        }
+        Err(_) => {
+            diagnostic_log().error(
+                "instance.stop",
+                format!(
+                    "the process did not leave after the SIGKILL; pid={pid}; timeout={}s",
+                    KILL_WAIT_TIMEOUT.as_secs()
+                ),
+            );
+            return Err(anyhow!(
+                "浏览器进程未在 {} 秒后退出：pid={pid}",
+                KILL_WAIT_TIMEOUT.as_secs()
+            ));
+        }
+    }
     diagnostic_log().info(
         "instance.stop",
         format!("process stopped; pid={pid}; signal=SIGKILL"),
@@ -203,12 +259,38 @@ pub async fn stop_browser(process: &mut BrowserProcess, timeout: Duration) -> Re
 
 /// Send a signal to a process.
 ///
-/// A process that is gone already is not an error: the caller only wants
-/// the signal to be delivered if the process is still there.
-fn send_signal(pid: u32, signal: libc::c_int) {
+/// The answer of the system call is checked: a signal that cannot be
+/// delivered is reported with the errno of the system, so that the caller
+/// can write it into the diagnostic log.
+///
+/// # Errors
+///
+/// The function fails when the signal cannot be delivered, e.g. because the
+/// process is gone already (`ESRCH`) or the caller may not signal it
+/// (`EPERM`).
+fn send_signal(pid: u32, signal: libc::c_int) -> Result<()> {
     // The call is safe: `kill` only reads its arguments and sends a signal.
-    unsafe {
-        libc::kill(pid as libc::pid_t, signal);
+    let answer = unsafe { libc::kill(pid as libc::pid_t, signal) };
+    if answer == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    let errno = error.raw_os_error().unwrap_or(-1);
+    bail!(
+        "无法向进程 {pid} 发送信号 {}：{error}（errno={errno}）",
+        signal_name(signal)
+    )
+}
+
+/// The name of a signal, for the diagnostic log.
+fn signal_name(signal: libc::c_int) -> &'static str {
+    match signal {
+        libc::SIGHUP => "SIGHUP",
+        libc::SIGINT => "SIGINT",
+        libc::SIGTERM => "SIGTERM",
+        libc::SIGKILL => "SIGKILL",
+        libc::SIGQUIT => "SIGQUIT",
+        _ => "SIG?",
     }
 }
 
@@ -248,6 +330,35 @@ async fn ensure_executable(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The helpers the tests of the crate share.
+///
+/// The helpers live in the crate itself, so that every test module of the
+/// crate can use them without a new top level module.
+#[cfg(test)]
+pub(crate) mod testutil {
+    use std::fs;
+    use std::path::Path;
+
+    /// Whether the process still runs.
+    ///
+    /// A process that was killed but not collected yet is a zombie: it is
+    /// dead, it only waits for its parent to collect it. A process that is
+    /// gone is dead as well.
+    pub fn process_is_running(pid: &str) -> bool {
+        let stat = Path::new("/proc").join(pid).join("stat");
+        let text = match fs::read_to_string(&stat) {
+            Ok(text) => text,
+            // The process is gone.
+            Err(_) => return false,
+        };
+        let Some((_, rest)) = text.rsplit_once(')') else {
+            return false;
+        };
+        let state = rest.split_whitespace().next().unwrap_or("");
+        state != "Z"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,29 +380,11 @@ mod tests {
         fs::set_permissions(path, permissions).expect("set permissions");
     }
 
-    /// Whether the process still runs.
-    ///
-    /// A process that was killed but not collected yet is a zombie: it is
-    /// dead, it only waits for its parent to collect it.
-    fn process_is_running(pid: &str) -> bool {
-        let stat = Path::new("/proc").join(pid).join("stat");
-        let text = match fs::read_to_string(&stat) {
-            Ok(text) => text,
-            // The process is gone.
-            Err(_) => return false,
-        };
-        let Some((_, rest)) = text.rsplit_once(')') else {
-            return false;
-        };
-        let state = rest.split_whitespace().next().unwrap_or("");
-        state != "Z"
-    }
-
     /// Wait until the process is gone, at most `timeout`.
     async fn wait_until_gone(pid: u32, timeout: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            if !process_is_running(&pid.to_string()) {
+            if !crate::process::testutil::process_is_running(&pid.to_string()) {
                 return true;
             }
             if tokio::time::Instant::now() >= deadline {
@@ -364,7 +457,7 @@ mod tests {
         let mut process = spawn_browser(&plan).await.expect("spawn");
         assert!(process.pid > 0, "pid: {}", process.pid);
         assert!(
-            process_is_running(&process.pid.to_string()),
+            crate::process::testutil::process_is_running(&process.pid.to_string()),
             "the browser must run"
         );
 
@@ -434,5 +527,180 @@ mod tests {
 
         let plan = launch_plan(executable);
         assert!(spawn_browser(&plan).await.is_err());
+    }
+
+    // ------------------------------------------------------------------
+    // The tests of the review fixes of Task 8.
+    // ------------------------------------------------------------------
+
+    /// The wait after the `SIGKILL` must have an explicit upper bound.
+    #[test]
+    fn the_wait_after_the_kill_has_an_explicit_upper_bound() {
+        assert_eq!(super::KILL_WAIT_TIMEOUT, Duration::from_secs(5));
+    }
+
+    /// A signal that cannot be delivered must be reported with the errno.
+    #[test]
+    fn a_signal_to_a_dead_process_is_reported_with_the_errno() {
+        // A pid above the highest one the kernel hands out is never alive.
+        let error = super::send_signal(4_000_000, libc::SIGTERM).expect_err("the pid is dead");
+        let text = error.to_string();
+        assert!(
+            text.contains("SIGTERM"),
+            "the error must name the signal: {text}"
+        );
+        assert!(
+            text.contains("errno="),
+            "the error must carry the errno: {text}"
+        );
+    }
+
+    /// Stopping a browser that left on its own succeeds and stays idempotent.
+    #[tokio::test]
+    async fn the_stop_of_a_browser_that_left_already_succeeds() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let executable = dir.path().join("browser");
+        write_script(&executable, "exit 0\n");
+
+        let plan = launch_plan(executable);
+        let mut process = spawn_browser(&plan).await.expect("spawn");
+        // The browser leaves on its own.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let started = tokio::time::Instant::now();
+        stop_browser(&mut process, Duration::from_secs(2))
+            .await
+            .expect("stop");
+        assert!(
+            started.elapsed() < super::KILL_WAIT_TIMEOUT,
+            "the stop must not wait for the upper bound: {:?}",
+            started.elapsed()
+        );
+        // A second stop of the same process succeeds as well.
+        stop_browser(&mut process, Duration::from_secs(2))
+            .await
+            .expect("the stop is idempotent");
+    }
+
+    /// A child that leaves right away must not make the stop hang.
+    #[tokio::test]
+    async fn the_stop_of_a_child_that_leaves_immediately_returns() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let executable = dir.path().join("browser");
+        write_script(&executable, "exit 0\n");
+
+        let plan = launch_plan(executable);
+        let mut process = spawn_browser(&plan).await.expect("spawn");
+
+        let started = tokio::time::Instant::now();
+        stop_browser(&mut process, Duration::from_millis(100))
+            .await
+            .expect("stop");
+        assert!(
+            started.elapsed() < super::KILL_WAIT_TIMEOUT,
+            "the wait path must return before the upper bound: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The test build must not write the diagnostic log into the home of the
+    /// user.
+    #[test]
+    fn the_test_build_writes_the_log_into_a_temporary_root() {
+        let root = super::diagnostic_log_root();
+        assert!(
+            root.starts_with(std::env::temp_dir()),
+            "the log root of the test build must be temporary: {root:?}"
+        );
+        assert_ne!(
+            root,
+            AppPaths::from_env().logs_dir,
+            "the test build must not write into the home of the user"
+        );
+        // The global log really uses that root.
+        let date = chrono::Utc::now().date_naive();
+        assert_eq!(
+            super::diagnostic_log().path_for(date).parent(),
+            Some(root.as_path()),
+            "the global log must live in the temporary root"
+        );
+    }
+
+    /// The shared helper sees a process that runs.
+    #[test]
+    fn the_shared_helper_sees_a_running_process() {
+        let child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 30")
+            .spawn()
+            .expect("spawn");
+        let pid = child.id().to_string();
+        assert!(
+            crate::process::testutil::process_is_running(&pid),
+            "the process {pid} must run"
+        );
+        let mut child = child;
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// The shared helper sees a process that left.
+    #[test]
+    fn the_shared_helper_sees_a_process_that_left() {
+        let child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("exit 0")
+            .spawn()
+            .expect("spawn");
+        let pid = child.id().to_string();
+        let mut child = child;
+        let _ = child.wait();
+        assert!(
+            !crate::process::testutil::process_is_running(&pid),
+            "the process {pid} is gone"
+        );
+    }
+
+    /// The shared helper treats a zombie as dead.
+    #[test]
+    fn the_shared_helper_treats_a_zombie_as_dead() {
+        let child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 30")
+            .spawn()
+            .expect("spawn");
+        let pid = child.id().to_string();
+        let mut child = child;
+        // The child is killed but not collected: it stays a zombie.
+        unsafe {
+            libc::kill(child.id() as libc::pid_t, libc::SIGKILL);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut state = String::new();
+        while std::time::Instant::now() < deadline {
+            state = read_process_state(&pid);
+            if state == "Z" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(state, "Z", "the child {pid} must be a zombie");
+        assert!(
+            !crate::process::testutil::process_is_running(&pid),
+            "a zombie is dead"
+        );
+        let _ = child.wait();
+    }
+
+    /// The state of a process, as the kernel reports it.
+    fn read_process_state(pid: &str) -> String {
+        let stat = Path::new("/proc").join(pid).join("stat");
+        let Ok(text) = fs::read_to_string(&stat) else {
+            return String::new();
+        };
+        let Some((_, rest)) = text.rsplit_once(')') else {
+            return String::new();
+        };
+        rest.split_whitespace().next().unwrap_or("").to_string()
     }
 }

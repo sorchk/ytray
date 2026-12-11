@@ -904,7 +904,7 @@ mod tests {
     async fn wait_for_process_to_exit(pid: &str, timeout: Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            if !process_is_running(pid) {
+            if !crate::process::testutil::process_is_running(pid) {
                 return true;
             }
             if std::time::Instant::now() >= deadline {
@@ -944,28 +944,5 @@ mod tests {
         let mut permissions = fs::metadata(path).expect("stat file").permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(path, permissions).expect("set permissions");
-    }
-
-    /// Whether the process still runs.
-    ///
-    /// A process that was killed but not reaped yet is a zombie: it is dead,
-    /// it only waits for its parent to collect it.
-    fn process_is_running(pid: &str) -> bool {
-        let stat = Path::new("/proc").join(pid).join("stat");
-        let text = match fs::read_to_string(&stat) {
-            Ok(text) => text,
-            // The process is gone.
-            Err(_) => return false,
-        };
-        // The state follows the command name, which is wrapped in brackets.
-        let state = match text.rfind(')') {
-            Some(index) => text[index + 1..]
-                .split_whitespace()
-                .next()
-                .unwrap_or_default()
-                .to_string(),
-            None => String::new(),
-        };
-        state != "Z"
     }
 }
