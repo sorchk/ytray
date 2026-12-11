@@ -28,7 +28,9 @@
 //! * **Stopping never stops the wrong process.** The manager stops the exact
 //!   process it started. When it has no live handle (the app was restarted
 //!   while the browser kept running) it falls back to the recorded
-//!   `process_id`, which is a `u32` and therefore checkable.
+//!   `process_id` — and only sends a signal when the command line of that pid
+//!   still carries the `--user-data-dir` of this very instance, because a pid
+//!   recorded before a reboot may belong to somebody else by now.
 //!
 //! # What is aligned with macOS and what is not
 //!
@@ -67,7 +69,7 @@ use crate::launcher::{build_launch_plan, LaunchArgsInput, LaunchPlan};
 use crate::paths::AppPaths;
 use crate::process::{allocate_debug_port, spawn_browser, stop_browser, BrowserProcess};
 use crate::runtime::discovery::{discover_runtimes, BrowserKind, BrowserRuntime, RuntimeSource};
-use crate::settings::{LaunchSettings, SettingsStore};
+use crate::settings::{build_proxy_address, LaunchSettings, SettingsStore};
 
 /// A boxed, `Send` future: the shape the asynchronous seams are made of.
 ///
@@ -316,7 +318,20 @@ impl InstanceManager {
         }
         // No live handle: the browser outlived a previous run of the app.
         if let Some(pid) = instance.process_id {
-            signal_until_gone(pid, timeout).await?;
+            if process_owns_profile(pid, &instance.profile_path) {
+                signal_until_gone(pid, timeout).await?;
+            } else {
+                // The pid is gone, or it was handed to an unrelated process
+                // since the record was written. A pid alone is no proof, so no
+                // signal is sent.
+                self.log.info(
+                    "instance.stop",
+                    format!(
+                        "instance={}; pid={pid} 进程已不存在或已被复用，未发信号",
+                        instance.id
+                    ),
+                );
+            }
         }
         self.mark_stopped(&instance)
     }
@@ -463,8 +478,9 @@ impl InstanceManager {
             Some(history) => PathBuf::from(&history.profile_path),
             None => profile_root(&self.paths, &configuration).join(&id),
         };
-        tokio::fs::create_dir_all(&profile)
-            .await
+        // The profile holds cookies and logins, so it is created private
+        // (mode 0700) instead of with whatever the umask allows.
+        crate::fsutil::create_private_dir(&profile)
             .map_err(|error| anyhow!("无法创建浏览器配置目录：{}（{error}）", profile.display()))?;
         let start = MIN_DEBUG_PORT.max(configuration.debug_port);
         // Saturated on purpose: a configured port of 65535 must produce an
@@ -474,16 +490,16 @@ impl InstanceManager {
             .max(start.saturating_add(1));
         let debug_port = allocate_debug_port(start, limit).await?;
         let isolated = mode == ISOLATED_MODE;
-        // A browser that authenticates to a proxy must not be handed a session
-        // restore flag: the login page would be restored instead of the
-        // browsing session (macOS `launchUsesProxy`).
-        let uses_proxy_authentication = !isolated
-            && (!configuration.proxy_username.is_empty()
-                || configuration
-                    .proxy_password
-                    .as_deref()
-                    .map(|password| !password.is_empty())
-                    .unwrap_or(false));
+        // A restore always continues the session.
+        //
+        // macOS climbs down here for an instance that authenticates to a
+        // proxy (`!usesProxyAuthentication`): its proxy-auth extension injects
+        // the credential when the session is *not* restored, so restoring
+        // would land the user on the login page. That extension has no
+        // counterpart on Linux — the credential never reaches the browser, the
+        // argv only carries `scheme://host:port` — so the exception has no
+        // meaning here and is deliberately not ported: copying it would only
+        // drop proxy users on the start page after a restore.
         let input = LaunchArgsInput {
             profile_path: profile.clone(),
             debug_port,
@@ -491,7 +507,7 @@ impl InstanceManager {
             extensions: Vec::new(),
             runtime_kind: runtime.kind,
             runtime_version: runtime.version.clone(),
-            restore_last_session: history.is_some() && !uses_proxy_authentication,
+            restore_last_session: history.is_some(),
             additional_flags: configuration.additional_flags.clone(),
             identity_badge: badge.clone(),
             home_url: configuration.home_url.clone(),
@@ -544,9 +560,22 @@ impl InstanceManager {
                     .await
                     .insert(facts.id.clone(), process);
                 let instance = facts.into_instance(history, Some(pid), snapshot);
-                self.store
-                    .upsert(instance.clone())
-                    .map_err(|error| anyhow!("{error}"))?;
+                if let Err(error) = self.store.upsert(instance.clone()) {
+                    // A browser whose record could not be written is
+                    // unreachable: `stop` finds instances through the store, so
+                    // the handle is taken back and the process is stopped here
+                    // instead of being left running until the manager drops.
+                    if let Some(mut process) = self.processes.lock().await.remove(&instance.id) {
+                        let stopped = self.launcher.stop(&mut process, FALLBACK_KILL_WAIT).await;
+                        if let Err(stop_error) = stopped {
+                            self.log.error(
+                                "instance.launch",
+                                format!("could not stop the unrecorded process; pid={pid}; error={stop_error}"),
+                            );
+                        }
+                    }
+                    return Err(anyhow!("{error}"));
+                }
                 self.log.info(
                     "instance.launch",
                     format!(
@@ -831,29 +860,17 @@ fn quick_launch_configuration(
 
 /// The preset proxy as a `host:port` server string, when the preset is usable.
 ///
-/// `settings::build_proxy_address` is private to its module, so the validation
-/// mirrors it here: a preset that would produce a broken `--proxy-server` must
-/// fail loudly instead of being handed to the browser.
+/// The validation is `settings::build_proxy_address`, the very function the
+/// settings store uses to spell `presetProxyServer`: a preset that would produce
+/// a broken `--proxy-server` fails loudly instead of reaching the browser, and
+/// the two callers cannot drift apart (a copy here used to judge IPv6 hosts
+/// differently).
 fn preset_proxy_server(settings: &LaunchSettings) -> Option<String> {
-    let host = settings.preset_proxy_host.trim();
-    let host = host.strip_prefix('[').unwrap_or(host);
-    let host = host.strip_suffix(']').unwrap_or(host);
-    if host.is_empty() || host.contains("://") || host.contains('/') || host.contains('@') {
-        return None;
-    }
-    if settings.preset_proxy_port == 0 {
-        return None;
-    }
-    let host = match host.parse::<std::net::Ipv6Addr>() {
-        Ok(address) => format!("[{address}]"),
-        Err(_) if host.contains(':') => return None,
-        Err(_) => host.to_string(),
-    };
-    Some(format!(
-        "{}://{host}:{}",
-        settings.preset_proxy_scheme.as_str(),
-        settings.preset_proxy_port
-    ))
+    build_proxy_address(
+        settings.preset_proxy_scheme,
+        &settings.preset_proxy_host,
+        settings.preset_proxy_port,
+    )
 }
 
 /// macOS `isAllowedStartURL`: http/https with a host, or a chrome/about page.
@@ -908,8 +925,8 @@ fn source_name(source: RuntimeSource) -> &'static str {
 /// Stop the process `pid` even though the manager holds no handle for it.
 ///
 /// This is the post-restart path of ruling E: the browser survived the app, so
-/// only the recorded pid is left. The pid is checked against `/proc` before a
-/// signal is sent, and a process that is already gone is success.
+/// only the recorded pid is left. The caller checks the identity of the process
+/// first ([`process_owns_profile`]); a process that is already gone is success.
 async fn signal_until_gone(pid: u32, timeout: Duration) -> Result<()> {
     if !process_is_alive(pid) {
         return Ok(());
@@ -926,6 +943,32 @@ async fn signal_until_gone(pid: u32, timeout: Duration) -> Result<()> {
         "浏览器进程未在 {} 秒后退出：pid={pid}",
         FALLBACK_KILL_WAIT.as_secs()
     )
+}
+
+/// Whether `pid` is the browser of the instance that owns `profile_path`.
+///
+/// `instances.json` outlives a reboot, so a recorded pid may name an unrelated
+/// process by now (the browser is gone, its pid was reused). The identity of a
+/// browser is its command line: this manager starts every instance with
+/// `--user-data-dir=<profile>`, and the profile is unique to the instance, so a
+/// process that does not carry that exact argument is not ours.
+///
+/// A command line that cannot be read (no `/proc/<pid>`, no permission to read
+/// it) is treated as "not ours": a signal needs a positive identification.
+fn process_owns_profile(pid: u32, profile_path: &str) -> bool {
+    let wanted = profile_path.trim();
+    if wanted.is_empty() {
+        return false;
+    }
+    let Ok(command_line) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    // The arguments are NUL separated; an unreadable argument is skipped.
+    command_line
+        .split(|byte| *byte == 0)
+        .filter_map(|argument| std::str::from_utf8(argument).ok())
+        .filter_map(|argument| argument.strip_prefix("--user-data-dir="))
+        .any(|value| value == wanted)
 }
 
 /// Poll `pid` until it exits or `timeout` elapses.
@@ -1230,13 +1273,48 @@ mod tests {
         text
     }
 
+    /// A child process that spawns a browser-shaped command line and waits for
+    /// `--user-data-dir` to become readable.
+    ///
+    /// Between `fork` and `exec` the kernel shows an *empty* `/proc/<pid>/cmdline`
+    /// for the new child, so a test that stops the pid immediately after
+    /// `spawn` would race the exec. A real recorded pid has long since exec'd,
+    /// so the wait belongs in the test, not in the identity check.
+    #[cfg(target_os = "linux")]
+    fn wait_for_profile_argument(pid: u32, profile: &str) {
+        let wanted = format!("--user-data-dir={profile}");
+        for _ in 0..500 {
+            if let Ok(bytes) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+                if bytes
+                    .split(|byte| *byte == 0)
+                    .any(|argument| argument == wanted.as_bytes())
+                {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the child never showed {wanted} on its command line");
+    }
+
     // ---------------------------------------------------------------------
     // Opening a new instance
     // ---------------------------------------------------------------------
 
     #[tokio::test]
     async fn open_starts_a_browser_and_records_a_running_instance() {
-        let harness = harness();
+        // The window starts at the requested port, so the first free port of
+        // `19122..19322` is handed out. A private window keeps the assertion
+        // deterministic: the allocator probes a port by binding and releasing
+        // it, so a parallel test holding the default 9222 for that instant
+        // would shift this instance to the next port.
+        let harness = harness_with(
+            LaunchSettings {
+                debug_port: 19122,
+                ..LaunchSettings::default()
+            },
+            vec![sample_runtime()],
+        );
         let outcome = harness.manager.open(request()).await.expect("the open");
         assert_eq!(outcome.launch_status, "starting");
         let instance = &outcome.instance;
@@ -1245,9 +1323,19 @@ mod tests {
             instance.process_id.is_some(),
             "a running instance has a pid"
         );
-        assert_eq!(instance.debug_port, 9222);
+        assert_eq!(instance.debug_port, 19122);
         assert_eq!(instance.identity_badge, "A");
         assert_eq!(instance.mode, "quick");
+        // The profile keeps cookies, so it is created private (0700).
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let metadata = std::fs::metadata(&instance.profile_path).expect("the profile");
+            assert_eq!(
+                metadata.permissions().mode() & 0o777,
+                0o700,
+                "the profile directory is private"
+            );
+        }
         assert_eq!(instance.start_url, "chrome://newtab");
         assert_eq!(instance.runtime_id, harness.runtime.id);
         assert_eq!(instance.name, "浏览器实例 1");
@@ -1581,6 +1669,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn open_restores_the_session_of_a_proxied_instance() {
+        // macOS drops `--restore-last-session` for an instance that goes
+        // through an authenticated proxy, because its proxy-auth extension
+        // injects the credential only when no session is restored. Linux has no
+        // such extension, so the exception is not ported: a proxied restore
+        // continues the session like any other.
+        let settings = LaunchSettings {
+            preset_proxy_host: "127.0.0.1".to_string(),
+            preset_proxy_port: 8083,
+            preset_proxy_username: "alice".to_string(),
+            preset_proxy_password: "s3cret-proxy".to_string(),
+            ..LaunchSettings::default()
+        };
+        let harness = harness_with(settings, vec![sample_runtime()]);
+        let id = uuid();
+        let mut history = record(&id, InstanceStatus::Stopped, "B");
+        history.runtime_id = harness.runtime.id.clone();
+        history.profile_path = harness
+            .paths
+            .profiles_dir
+            .join("proxied-profile")
+            .to_string_lossy()
+            .into_owned();
+        // The snapshot of the previous run carries the proxy *and* the account:
+        // exactly the shape macOS refuses to restore.
+        history.settings_snapshot = serde_json::json!({
+            "proxyServer": "http://127.0.0.1:8083",
+            "proxyUsername": "alice",
+        });
+        harness.store.upsert(history).expect("the history");
+        let outcome = harness
+            .manager
+            .open(OpenRequest {
+                instance_id: Some(id),
+                ..request()
+            })
+            .await
+            .expect("the proxied restore");
+        assert_eq!(outcome.instance.status, InstanceStatus::Running);
+        let plan = harness.launcher.plans().remove(0);
+        assert!(
+            plan.args
+                .contains(&"--proxy-server=http://127.0.0.1:8083".to_string()),
+            "the restore keeps the proxy: {:?}",
+            plan.args
+        );
+        assert!(
+            plan.args.contains(&"--restore-last-session".to_string()),
+            "a proxied restore continues the session: {:?}",
+            plan.args
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_instance_does_not_restore_the_last_session() {
+        // The other direction of the flag: with no history there is no session
+        // to continue, so the browser must open the start page.
+        let harness = harness();
+        harness.manager.open(request()).await.expect("the open");
+        let plan = harness.launcher.plans().remove(0);
+        assert!(
+            !plan.args.contains(&"--restore-last-session".to_string()),
+            "a new instance starts at its start page: {:?}",
+            plan.args
+        );
+    }
+
+    #[tokio::test]
     async fn open_refuses_to_restore_a_running_instance() {
         let harness = harness();
         let id = uuid();
@@ -1671,8 +1827,21 @@ mod tests {
         assert_eq!(history.len(), 1, "the attempt is kept as history");
         assert_eq!(history[0].status, InstanceStatus::Failed);
         assert_eq!(history[0].process_id, None);
+        // A failed attempt keeps its start time: that is what keeps the record
+        // in the history of its badge (`InstanceStore::consolidate_history`
+        // drops a record without one).
+        let started_at = history[0]
+            .started_at
+            .clone()
+            .expect("the failed attempt has a start time");
+        assert_eq!(started_at.len(), 20, "the timestamp has the fixed format");
+        assert!(started_at.ends_with('Z'), "the timestamp is UTC");
         let reloaded = InstanceStore::load(&harness.paths.instances_file).expect("the file");
         assert_eq!(reloaded.list()[0].status, InstanceStatus::Failed);
+        assert!(
+            reloaded.list()[0].started_at.is_some(),
+            "the start time survives the file"
+        );
         // The failed attempt does not block the next one.
         harness.launcher.recover();
         let outcome = harness
@@ -1770,19 +1939,32 @@ mod tests {
             .expect("the last stop");
     }
 
+    /// A pid recorded before the app restarted is not a handle, so the manager
+    /// identifies the process by the `--user-data-dir` on its command line
+    /// before signalling it.
     #[tokio::test]
     async fn stop_signals_a_process_the_manager_does_not_own() {
-        let harness = harness();
-        let child = tokio::process::Command::new("/bin/sh")
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let profile = dir
+            .path()
+            .join("owned-profile")
+            .to_string_lossy()
+            .into_owned();
+        let mut child = tokio::process::Command::new("/bin/sh")
             .arg("-c")
             .arg("sleep 30")
+            .arg("sh")
+            .arg(format!("--user-data-dir={profile}"))
             .kill_on_drop(true)
             .spawn()
             .expect("a child");
         let pid = child.id().expect("a pid");
+        wait_for_profile_argument(pid, &profile);
         let id = uuid();
         let mut instance = record(&id, InstanceStatus::Running, "A");
         instance.process_id = Some(pid);
+        instance.profile_path = profile;
+        let harness = harness();
         harness.store.upsert(instance).expect("the record");
         harness
             .manager
@@ -1796,6 +1978,65 @@ mod tests {
         let stored = harness.store.list();
         assert_eq!(stored[0].status, InstanceStatus::Stopped);
         assert_eq!(stored[0].process_id, None);
+        assert!(
+            !log_text(&harness.paths).contains("未发信号"),
+            "the identity matched, so a signal was sent"
+        );
+        let _ = child.wait().await;
+    }
+
+    /// The pid of the record now belongs to an unrelated process (a reboot
+    /// happened in between, the browser is long gone): the manager must leave
+    /// it alone and record the instance as stopped.
+    #[tokio::test]
+    async fn stop_leaves_a_reused_pid_alone() {
+        let harness = harness();
+        let intruder_dir = tempfile::tempdir().expect("a temp dir");
+        let intruder_profile = intruder_dir
+            .path()
+            .join("somebody-else-profile")
+            .to_string_lossy()
+            .into_owned();
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("sleep 30")
+            .arg("sh")
+            .arg(format!("--user-data-dir={intruder_profile}"))
+            .kill_on_drop(true)
+            .spawn()
+            .expect("a child");
+        let pid = child.id().expect("a pid");
+        wait_for_profile_argument(pid, &intruder_profile);
+        let id = uuid();
+        let mut instance = record(&id, InstanceStatus::Running, "A");
+        instance.process_id = Some(pid);
+        instance.profile_path = harness
+            .paths
+            .profiles_dir
+            .join("our-profile")
+            .to_string_lossy()
+            .into_owned();
+        harness.store.upsert(instance).expect("the record");
+        harness
+            .manager
+            .stop(&id, Duration::from_secs(2))
+            .await
+            .expect("the stop is a no-op");
+        assert!(
+            crate::process::testutil::process_is_running(&pid.to_string()),
+            "a process that does not carry our profile is never signalled"
+        );
+        let stored = harness.store.list();
+        assert_eq!(stored[0].status, InstanceStatus::Stopped);
+        assert_eq!(stored[0].process_id, None);
+        let log = log_text(&harness.paths);
+        assert!(
+            log.contains("未发信号"),
+            "the stop explains why no signal was sent: {log}"
+        );
+        // The child is ours to clean up, not the manager's.
+        let _ = child.kill().await;
+        let _ = child.wait().await;
     }
 
     #[tokio::test]

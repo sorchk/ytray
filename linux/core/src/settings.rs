@@ -841,7 +841,10 @@ fn parse_proxy_address(value: &str) -> Option<ProxyEndpoint> {
 /// A host that carries a colon but is no IPv6 literal is not bracketed: the
 /// build fails, and the caller falls back to the default address while the
 /// stored host is kept.
-fn build_proxy_address(scheme: ProxyScheme, host: &str, port: u16) -> Option<String> {
+///
+/// The instance manager builds the `--proxy-server` of an instance with this
+/// same function, so one definition decides what a usable preset is.
+pub(crate) fn build_proxy_address(scheme: ProxyScheme, host: &str, port: u16) -> Option<String> {
     let host = strip_brackets(host.trim());
     if host.is_empty()
         || host.contains("://")
