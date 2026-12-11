@@ -16,6 +16,9 @@
 //!   message can never forge a second log entry.
 //! * Writing is best effort. A log that cannot be written is dropped
 //!   silently — diagnostics must never take the caller down.
+//! * The log directory is created with mode `0700` and the daily log files
+//!   with mode `0600`: a diagnostic log names files, hosts and profiles, so
+//!   it stays private to its owner.
 //! * Credential material (URL user info, `authorization` headers and
 //!   `password` / `token` / `secret` values) is redacted before it reaches the
 //!   file, so the "no private keys, tokens or proxy passwords in the log" rule
@@ -25,8 +28,9 @@
 //! (14 days by default). Files that do not look like a daily log file are
 //! left alone.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use chrono::{NaiveDate, TimeDelta, Utc};
@@ -50,12 +54,26 @@ const LINE_TIMESTAMP_FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
 /// the next separator character.
 const SECRET_KEYS: [&str; 5] = ["password", "passwd", "pwd", "token", "secret"];
 
-/// Keywords whose assigned value is credential material. The value runs to the
-/// end of the line, as an HTTP header value does.
+/// Keywords whose value is credential material, in the shape of an HTTP
+/// header value: a single word, optionally followed by the secret word of a
+/// credential scheme (`Bearer <token>`).
 const SECRET_HEADERS: [&str; 2] = ["proxy-authorization", "authorization"];
 
 /// Placeholder written instead of credential material.
 const REDACTED: &str = "***";
+
+/// Mode of the daily log files: readable and writable by the owner only.
+///
+/// The macOS logger creates its log file with `0o600` as well
+/// (`darwin/Sources/YTray/DiagnosticLog.swift`): a diagnostic log names
+/// files, hosts and profiles, so it must not be readable by other users.
+const LOG_FILE_MODE: u32 = 0o600;
+
+/// Mode of the log directory: the owner only.
+const LOG_DIR_MODE: u32 = 0o700;
+
+/// Credential schemes whose value is a scheme word plus a secret word.
+const CREDENTIAL_SCHEMES: [&str; 5] = ["bearer", "basic", "digest", "token", "apikey"];
 
 /// A rotating, daily diagnostic log.
 ///
@@ -170,11 +188,51 @@ impl DiagnosticLog {
 fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+            create_log_dir(parent)?;
         }
     }
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut file = open_log_file(path)?;
     file.write_all(line.as_bytes())
+}
+
+/// Create the log directory, readable by its owner only.
+fn create_log_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    builder.mode(LOG_DIR_MODE);
+    builder.create(path)?;
+    // `mode` only applies to directories that this call creates and it is
+    // filtered through the process umask, so the mode of the log directory
+    // itself is set explicitly.
+    restrict_path_permissions(path, LOG_DIR_MODE);
+    Ok(())
+}
+
+/// Open the daily log file for appending, with owner-only permissions.
+fn open_log_file(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    options.mode(LOG_FILE_MODE);
+    let file = options.open(path)?;
+    // `mode` only applies to a file that this call creates and it is
+    // filtered through the process umask, so the mode of the log file is set
+    // explicitly as well: a file that already exists must never keep a wider
+    // mode than the owner-only one.
+    if let Ok(metadata) = file.metadata() {
+        if metadata.permissions().mode() & 0o777 != LOG_FILE_MODE {
+            let _ = file.set_permissions(fs::Permissions::from_mode(LOG_FILE_MODE));
+        }
+    }
+    Ok(file)
+}
+
+/// Restrict `path` to `mode` when it is wider.
+fn restrict_path_permissions(path: &Path, mode: u32) {
+    if let Ok(metadata) = fs::metadata(path) {
+        if metadata.permissions().mode() & 0o777 != mode {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        }
+    }
 }
 
 /// The date encoded in a daily log file name.
@@ -252,20 +310,21 @@ fn redact_assignments(text: &str) -> String {
 /// Find the earliest credential keyword in `text`.
 ///
 /// Returns the offset of the keyword, the keyword itself and whether the
-/// keyword is an HTTP header, whose value runs to the end of the line.
+/// keyword is an HTTP header, whose value is a single word instead of an
+/// assignment.
 fn find_marker(text: &str) -> Option<(usize, &'static str, bool)> {
     let lower = text.to_ascii_lowercase();
     let mut found: Option<(usize, &'static str, bool)> = None;
     for marker in SECRET_KEYS {
         if let Some(index) = lower.find(marker) {
-            if found.map_or(true, |(current, _, _)| index < current) {
+            if found.is_none_or(|(current, _, _)| index < current) {
                 found = Some((index, marker, false));
             }
         }
     }
     for marker in SECRET_HEADERS {
         if let Some(index) = lower.find(marker) {
-            if found.map_or(true, |(current, _, _)| index < current) {
+            if found.is_none_or(|(current, _, _)| index < current) {
                 found = Some((index, marker, true));
             }
         }
@@ -298,11 +357,10 @@ fn value_range(text: &str, marker_end: usize, header: bool) -> Option<(usize, us
     if position < bytes.len() && is_quote(bytes[position]) {
         position += 1;
     }
-    if header {
-        // A header value runs to the end of the line.
-        return Some((position, text.len()));
-    }
     let value_start = position;
+    if header {
+        return header_value_range(text, value_start);
+    }
     while position < bytes.len() && !is_value_terminator(bytes[position]) {
         position += 1;
     }
@@ -311,6 +369,53 @@ fn value_range(text: &str, marker_end: usize, header: bool) -> Option<(usize, us
         return None;
     }
     Some((value_start, position))
+}
+
+/// The range of a header value that starts at `value_start`.
+///
+/// The value ends at the first whitespace, quote, comma, right brace or
+/// bracket, semicolon or the end of the text — never at the end of the
+/// message.
+///
+/// macOS redacts the whole rest of the line for an `authorization` header
+/// (`[^\r\n]+`). The Linux log is a general event log: `mcp.request` and the
+/// other events carry payloads and follow-up text, so swallowing the tail
+/// would destroy the event. The value is therefore bounded here and the rest
+/// of the message is kept verbatim.
+///
+/// A credential is often a scheme word plus a secret word (`Bearer abc`).
+/// The word that follows the scheme belongs to the credential and is
+/// redacted together with it.
+fn header_value_range(text: &str, value_start: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut end = value_start;
+    while end < bytes.len() && !is_value_terminator(bytes[end]) {
+        end += 1;
+    }
+    if end == value_start {
+        // Nothing to redact.
+        return None;
+    }
+    if is_credential_scheme(&text[value_start..end]) {
+        let mut next = end;
+        while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+            next += 1;
+        }
+        let word_start = next;
+        while next < bytes.len() && !is_value_terminator(bytes[next]) {
+            next += 1;
+        }
+        if next > word_start {
+            end = next;
+        }
+    }
+    Some((value_start, end))
+}
+
+/// Whether `word` is a credential scheme that is followed by a secret word.
+fn is_credential_scheme(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    CREDENTIAL_SCHEMES.contains(&lower.as_str())
 }
 
 /// Whether `byte` quotes a credential value.
@@ -326,7 +431,7 @@ fn is_value_terminator(byte: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::DiagnosticLog;
-    use chrono::{Duration, Utc};
+    use chrono::{Duration, NaiveDate, Utc};
 
     #[test]
     fn writes_events_to_daily_file() {
@@ -386,6 +491,85 @@ mod tests {
         );
         let parsed = chrono::DateTime::parse_from_rfc3339(stamp).expect("rfc3339 timestamp");
         assert_eq!(parsed.offset().local_minus_utc(), 0);
+    }
+
+    #[test]
+    fn path_for_uses_the_frozen_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = DiagnosticLog::new(dir.path());
+        let date = NaiveDate::from_ymd_opt(2026, 12, 11).expect("valid date");
+        assert_eq!(
+            log.path_for(date).file_name(),
+            Some(std::ffi::OsStr::new("ytray-2026-12-11.log"))
+        );
+        assert_eq!(
+            log.path_for(date),
+            dir.path().join("ytray-2026-12-11.log"),
+            "the daily log lives directly in the log root"
+        );
+    }
+
+    #[test]
+    fn events_are_appended_and_never_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = DiagnosticLog::new(dir.path());
+        log.info("mcp.start", "listening on http://127.0.0.1:19222/mcp");
+        log.info("mcp.request", "tool call answered");
+        let date = Utc::now().date_naive();
+        let text = std::fs::read_to_string(log.path_for(date)).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "both events must be in the file: {text}");
+        assert!(lines[0].contains("[info] mcp.start listening on"), "{text}");
+        assert!(
+            lines[1].contains("[info] mcp.request tool call answered"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_log_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = DiagnosticLog::new(dir.path());
+        log.info("mcp.start", "listening on http://127.0.0.1:19222/mcp");
+        let mode = std::fs::metadata(log.path_for(Utc::now().date_naive()))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "the log file must not be readable by others");
+    }
+
+    #[test]
+    fn an_existing_log_file_is_not_widened() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = DiagnosticLog::new(dir.path());
+        let path = log.path_for(Utc::now().date_naive());
+        std::fs::write(&path, "old line\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        log.info("mcp.start", "listening on http://127.0.0.1:19222/mcp");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the log file must not stay readable by others");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.starts_with("old line\n"),
+            "the file must not be truncated"
+        );
+    }
+
+    #[test]
+    fn the_log_directory_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("logs");
+        let log = DiagnosticLog::new(&root);
+        log.info("mcp.start", "listening on http://127.0.0.1:19222/mcp");
+        let mode = std::fs::metadata(&root).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o700,
+            "the log directory must not be readable by others"
+        );
     }
 
     #[test]
@@ -496,6 +680,36 @@ mod tests {
         assert_eq!(
             super::sanitize("password=hunter2, host=127.0.0.1"),
             "password=***, host=127.0.0.1"
+        );
+    }
+
+    #[test]
+    fn a_header_value_does_not_swallow_the_rest_of_the_message() {
+        assert_eq!(
+            super::sanitize(
+                "mcp.request upstream returned 401 (authorization: Bearer abc, retrying in 5s)"
+            ),
+            "mcp.request upstream returned 401 (authorization: ***, retrying in 5s)"
+        );
+        assert_eq!(
+            super::sanitize("authorization: Bearer abc"),
+            "authorization: ***"
+        );
+        assert_eq!(
+            super::sanitize("proxy-authorization: Basic dXNlcg== sent"),
+            "proxy-authorization: *** sent"
+        );
+    }
+
+    #[test]
+    fn a_header_value_does_not_swallow_a_json_payload() {
+        assert_eq!(
+            super::sanitize("{\"authorization\": \"Bearer xyz\", \"method\": \"GET\"}"),
+            "{\"authorization\": \"***\", \"method\": \"GET\"}"
+        );
+        assert_eq!(
+            super::sanitize("{\"url\": \"http://host/mcp\", \"authorization\": \"Bearer xyz\"}"),
+            "{\"url\": \"http://host/mcp\", \"authorization\": \"***\"}"
         );
     }
 
