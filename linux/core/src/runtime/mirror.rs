@@ -234,11 +234,14 @@ fn default_log_root() -> std::path::PathBuf {
     crate::paths::AppPaths::from_env().logs_dir
 }
 
-/// The host and the path of a manifest URL, for the log.
+/// The host and the path of a URL, for the log.
 ///
 /// The query string is left out: it can carry information that does not
 /// belong into a log file.
-fn describe_location(url: &str) -> String {
+///
+/// The installer writes the same kind of message for a failed download and
+/// shares this function, so that a signed URL never reaches a log file.
+pub(crate) fn describe_location(url: &str) -> String {
     match url.split_once("://") {
         Some((scheme, rest)) => {
             let (host, path) = rest.split_once('/').unwrap_or(("", rest));

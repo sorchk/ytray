@@ -34,6 +34,7 @@ use tokio::io::AsyncWriteExt;
 pub use crate::runtime::mirror::{select_linux_artifact, MirrorArtifact, MirrorVersion};
 
 use crate::diagnostics::DiagnosticLog;
+use crate::runtime::mirror::describe_location;
 
 /// The name of the managed program directory inside the runtime directory.
 const MANAGED_DIR_NAME: &str = "chrome-linux64";
@@ -325,7 +326,17 @@ async fn download_archive(
             .timeout(DOWNLOAD_TIMEOUT)
             .send()
             .await
-            .with_context(|| format!("运行时下载失败：{}", artifact.url))?;
+            // The url of the mirror can carry a signature in its query: the
+            // error must not write it into the log. `without_url` drops the
+            // url that reqwest attaches to its own error message.
+            .map_err(|error| error.without_url())
+            .with_context(|| {
+                format!(
+                    "运行时下载失败：{}（{}）",
+                    describe_location(&artifact.url),
+                    artifact.filename
+                )
+            })?;
         let status = response.status();
         if !status.is_success() {
             bail!("ZIP 下载返回异常：HTTP {status}");
@@ -372,13 +383,19 @@ fn download_percent(received: u64, total: Option<u64>) -> u8 {
 ///
 /// The entries may not escape the destination directory (the "zip slip"
 /// vulnerability): an entry with an absolute path or with a `..` that
-/// leaves the directory fails the whole extraction. The Unix permissions
-/// of the entries are restored, so that the browser stays executable.
+/// leaves the directory fails the whole extraction. A symbolic link that
+/// points outside of the destination directory is dropped, but the attempt
+/// is recorded in the log of the installation. The Unix permissions of the
+/// entries are restored, so that the browser stays executable.
 fn extract_archive(archive: &Path, destination: &Path) -> Result<()> {
     let file =
         fs::File::open(archive).with_context(|| format!("无法打开 {}", archive.display()))?;
     let mut zip =
         zip::ZipArchive::new(std::io::BufReader::new(file)).context("ZIP 归档无法读取")?;
+    // The extraction belongs to the installation, so it writes into the log
+    // of the installation: a hostile entry is recorded there. The log root
+    // is derived the same way `install_runtime` derives it.
+    let log = DiagnosticLog::new(log_root_for(destination.parent().unwrap_or(destination)));
 
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index).context("ZIP 条目无法读取")?;
@@ -407,9 +424,22 @@ fn extract_archive(archive: &Path, destination: &Path) -> Result<()> {
                 .and_then(|parent| parent.strip_prefix(destination).ok())
                 .unwrap_or_else(|| Path::new(""));
             // A link that points outside of the extraction directory is
-            // dropped instead of written.
-            if resolve_inside(destination, &link_dir.join(&target)).is_some() {
-                let _ = std::os::unix::fs::symlink(&target, &out_path);
+            // dropped instead of written. The archive is untrusted, so the
+            // dropped entry is recorded in the log of the installation: an
+            // error, because an archive that tries to leave its directory
+            // is not a normal archive.
+            if resolve_inside(destination, &link_dir.join(&target)).is_none() {
+                log.error(
+                    "runtime.install",
+                    format!(
+                        "ZIP 条目 {name:?} 是指向解压目录之外的符号链接，已丢弃（目标 {target:?}）"
+                    ),
+                );
+            } else if let Err(error) = std::os::unix::fs::symlink(&target, &out_path) {
+                // The link itself is safe, but it cannot be written: the
+                // installation continues with an incomplete archive, so the
+                // failure is reported instead of being swallowed.
+                bail!("无法创建符号链接 {}：{error}", out_path.display());
             }
             continue;
         }
@@ -478,12 +508,26 @@ fn ensure_executable(path: &Path) -> Result<()> {
 /// rollback fails, the old runtime stays in the backup and the error names
 /// it. The backup is removed when the promotion succeeded.
 fn replace_directory(staging: &Path, target: &Path, backup: &Path) -> Result<()> {
+    replace_directory_with(staging, target, backup, |from, to| fs::rename(from, to))
+}
+
+/// Replace `target` with `staging`, with an injectable rename.
+///
+/// `rename` replaces the file system call that moves the directories, so
+/// that the failure of the promotion and of the rollback can be provoked
+/// in a test. The behaviour is the one of [`replace_directory`].
+fn replace_directory_with(
+    staging: &Path,
+    target: &Path,
+    backup: &Path,
+    rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
     let existed = target.exists();
     if existed {
-        fs::rename(target, backup)
+        rename(target, backup)
             .with_context(|| format!("无法把旧运行时移到 {}", backup.display()))?;
     }
-    match fs::rename(staging, target) {
+    match rename(staging, target) {
         Ok(()) => {
             if existed {
                 let _ = fs::remove_dir_all(backup);
@@ -492,7 +536,7 @@ fn replace_directory(staging: &Path, target: &Path, backup: &Path) -> Result<()>
         }
         Err(source) => {
             if existed {
-                if let Err(rollback) = fs::rename(backup, target) {
+                if let Err(rollback) = rename(backup, target) {
                     bail!(
                         "安装和恢复旧版本均失败；原浏览器保留在 {}（{rollback}）",
                         backup.display()
@@ -598,6 +642,63 @@ mod tests {
             writer.finish().expect("finish");
         }
         buffer.into_inner()
+    }
+
+    /// A ZIP archive with a single file entry of the given name.
+    ///
+    /// The name is written into the archive verbatim: a name that escapes
+    /// the extraction directory has to reach the extractor unchanged.
+    fn build_zip_with_entry(name: &str) -> Vec<u8> {
+        let mut buffer = Cursor::new(Vec::new());
+        {
+            let mut writer = ZipWriter::new(&mut buffer);
+            let options = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .unix_permissions(0o755);
+            writer.start_file(name, options).expect("start file");
+            writer.write_all(b"payload").expect("write");
+            writer.finish().expect("finish");
+        }
+        buffer.into_inner()
+    }
+
+    /// A ZIP archive with a symbolic link entry.
+    ///
+    /// The link target is stored as the content of the entry, the way a
+    /// Unix tarball stores it.
+    fn build_zip_with_symlink(name: &str, target: &str) -> Vec<u8> {
+        let mut buffer = Cursor::new(Vec::new());
+        {
+            let mut writer = ZipWriter::new(&mut buffer);
+            let options = SimpleFileOptions::default().unix_permissions(0o777);
+            writer
+                .add_symlink(name, target, options)
+                .expect("add symlink");
+            writer.finish().expect("finish");
+        }
+        buffer.into_inner()
+    }
+
+    /// Extract `zip_bytes` into `<dir>/root/extract`.
+    ///
+    /// The extraction directory sits one level below `root`, so an entry
+    /// that escapes it would land in `root` — the place the tests watch.
+    fn extract_fixture(zip_bytes: &[u8], dir: &Path) -> Result<()> {
+        let archive = dir.join("fixture.zip");
+        fs::write(&archive, zip_bytes).unwrap();
+        extract_archive(&archive, &dir.join("root/extract"))
+    }
+
+    /// The contents of every daily log file of a log root.
+    fn read_logs(root: &Path) -> String {
+        let mut contents = String::new();
+        let Ok(entries) = fs::read_dir(root) else {
+            return contents;
+        };
+        for entry in entries.flatten() {
+            contents.push_str(&fs::read_to_string(entry.path()).unwrap());
+        }
+        contents
     }
 
     /// A manifest that describes the fixture archive.
@@ -1099,5 +1200,165 @@ mod tests {
         assert_eq!(resolve_inside(base, Path::new("../escape")), None);
         assert_eq!(resolve_inside(base, Path::new("/etc/passwd")), None);
         assert_eq!(resolve_inside(base, Path::new("a/../../escape")), None);
+    }
+
+    #[tokio::test]
+    async fn the_download_failure_does_not_write_the_query_of_the_url_into_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtimes_dir = dir.path().join("Runtimes");
+        let artifact = MirrorArtifact {
+            os: "linux".into(),
+            arch: "x64".into(),
+            format: "zip".into(),
+            filename: "chrome-cft-linux-x64.zip".into(),
+            url: "http://127.0.0.1:1/chrome.zip?Signature=abc123&OSSAccessKeyId=key".into(),
+            sha256: "a".repeat(64),
+            size: 1,
+        };
+
+        let error = install_runtime(&reqwest::Client::new(), &artifact, &runtimes_dir, |_| {})
+            .await
+            .unwrap_err();
+
+        let chain = format!("{error:#}");
+        assert!(
+            !chain.contains("Signature"),
+            "the query of the url leaked into the error: {chain}"
+        );
+        assert!(
+            !chain.contains("abc123"),
+            "the query of the url leaked into the error: {chain}"
+        );
+        assert!(
+            chain.contains("chrome-cft-linux-x64.zip"),
+            "the error must name the file: {chain}"
+        );
+        assert!(
+            chain.contains("下载失败"),
+            "the error must keep the meaning of a failed download: {chain}"
+        );
+        let logs = read_logs(&dir.path().join("logs"));
+        assert!(
+            !logs.contains("abc123"),
+            "the query of the url leaked into the log: {logs}"
+        );
+    }
+
+    #[test]
+    fn an_entry_that_escapes_the_extraction_directory_fails_the_extraction() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_bytes = build_zip_with_entry("../escape");
+
+        let error = extract_fixture(&zip_bytes, dir.path()).unwrap_err();
+
+        assert!(
+            error.to_string().contains("escape"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            !dir.path().join("root/escape").exists(),
+            "the entry must not be written outside of the extraction directory"
+        );
+        assert!(
+            !dir.path().join("escape").exists(),
+            "the entry must not be written outside of the extraction directory"
+        );
+    }
+
+    #[test]
+    fn a_symbolic_link_that_escapes_the_extraction_directory_fails_the_extraction() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_bytes = build_zip_with_symlink("../outside-link", "target");
+
+        let error = extract_fixture(&zip_bytes, dir.path()).unwrap_err();
+
+        assert!(
+            error.to_string().contains("outside-link"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            !dir.path().join("root/outside-link").exists(),
+            "the link must not be written outside of the extraction directory"
+        );
+    }
+
+    #[test]
+    fn a_symbolic_link_that_points_outside_the_extraction_directory_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_bytes = build_zip_with_symlink("chrome-linux64/link", "../../outside/target");
+
+        extract_fixture(&zip_bytes, dir.path()).unwrap();
+
+        assert!(
+            !dir.path().join("root/extract/chrome-linux64/link").exists(),
+            "the link must be dropped"
+        );
+        assert!(
+            !dir.path().join("root/outside").exists(),
+            "nothing must be created outside of the extraction directory"
+        );
+        let logs = read_logs(&dir.path().join("logs"));
+        assert!(
+            logs.contains("chrome-linux64/link"),
+            "the dropped entry must be recorded: {logs}"
+        );
+    }
+
+    #[test]
+    fn a_symbolic_link_that_cannot_be_created_fails_the_extraction() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_bytes = build_zip_with_symlink("chrome-linux64/link", "chrome-linux64/real");
+        // The link cannot be created: the path is taken already.
+        fs::create_dir_all(dir.path().join("root/extract/chrome-linux64")).unwrap();
+        fs::write(dir.path().join("root/extract/chrome-linux64/link"), b"x").unwrap();
+
+        let error = extract_fixture(&zip_bytes, dir.path()).unwrap_err();
+
+        assert!(
+            error.to_string().contains("link"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn the_error_names_the_backup_when_the_promotion_and_the_rollback_both_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("chrome-linux64");
+        let backup = dir.path().join("chrome-linux64.old");
+        let staging = dir.path().join("extract/chrome-linux64");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("chrome"), b"old").unwrap();
+        fs::create_dir_all(&staging).unwrap();
+
+        // The first rename moves the old runtime into the backup, every
+        // other rename fails: the promotion and the rollback.
+        let calls = std::cell::Cell::new(0usize);
+        let error = replace_directory_with(&staging, &target, &backup, |from, to| {
+            let call = calls.get();
+            calls.set(call + 1);
+            if call == 0 {
+                fs::rename(from, to)
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected failure",
+                ))
+            }
+        })
+        .unwrap_err();
+
+        assert!(
+            error.to_string().contains(&backup.display().to_string()),
+            "the error must name the backup: {error}"
+        );
+        assert!(
+            backup.join("chrome").exists(),
+            "the old runtime must stay in the backup"
+        );
+        assert_eq!(fs::read(backup.join("chrome")).unwrap(), b"old");
+        assert!(
+            !target.exists(),
+            "the failed promotion must not leave a runtime behind"
+        );
     }
 }
