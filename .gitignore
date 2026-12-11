@@ -54,3 +54,6 @@ ytray-design-review/
 
 windows/.dependencies/
 windows/development/FodyWeavers.xsd
+
+# git worktrees (isolated feature workspaces)
+.worktrees/
