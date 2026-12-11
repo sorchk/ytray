@@ -11,6 +11,7 @@
 //! empty environment variable as unset; both rules are honoured here so the
 //! resolved layout never depends on the process working directory.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// Directory name used underneath both XDG roots.
@@ -74,9 +75,18 @@ impl AppPaths {
     /// unset the filesystem root is used so that every resolved path stays
     /// absolute.
     pub fn from_env() -> AppPaths {
-        let config_home = env_path("XDG_CONFIG_HOME");
-        let data_home = env_path("XDG_DATA_HOME");
-        let home = env_path("HOME").unwrap_or_else(|| PathBuf::from("/"));
+        Self::from_env_with(|key| std::env::var_os(key))
+    }
+
+    /// Resolve the layout from an injectable environment lookup.
+    ///
+    /// `get` yields the raw value of an environment variable, or `None` when
+    /// the variable is unset. Injecting the lookup keeps the resolution rules
+    /// testable without mutating the process environment.
+    fn from_env_with(get: impl Fn(&str) -> Option<OsString>) -> AppPaths {
+        let config_home = env_path(get("XDG_CONFIG_HOME"));
+        let data_home = env_path(get("XDG_DATA_HOME"));
+        let home = env_path(get("HOME")).unwrap_or_else(|| PathBuf::from("/"));
         Self::resolve(config_home.as_deref(), data_home.as_deref(), &home)
     }
 
@@ -95,11 +105,9 @@ impl AppPaths {
     }
 }
 
-/// Read an environment variable as a path, treating an empty value as unset.
-fn env_path(key: &str) -> Option<PathBuf> {
-    std::env::var_os(key)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
+/// Read an environment value as a path, treating an empty value as unset.
+fn env_path(value: Option<OsString>) -> Option<PathBuf> {
+    value.filter(|value| !value.is_empty()).map(PathBuf::from)
 }
 
 /// The effective XDG root: the override when it is a usable absolute path,
@@ -114,6 +122,7 @@ fn xdg_root(override_dir: Option<&Path>, default: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::AppPaths;
+    use std::ffi::OsString;
     use std::path::Path;
 
     #[test]
@@ -122,16 +131,35 @@ mod tests {
         assert_eq!(paths.config_dir, Path::new("/home/u/.config/ytray"));
         assert_eq!(paths.data_dir, Path::new("/home/u/.local/share/ytray"));
         assert_eq!(paths.logs_dir, Path::new("/home/u/.local/share/ytray/logs"));
-        assert_eq!(paths.profiles_dir, Path::new("/home/u/.local/share/ytray/Profiles"));
-        assert_eq!(paths.runtimes_dir, Path::new("/home/u/.local/share/ytray/Runtimes"));
-        assert_eq!(paths.settings_file, Path::new("/home/u/.config/ytray/settings.json"));
-        assert_eq!(paths.instances_file, Path::new("/home/u/.local/share/ytray/instances.json"));
-        assert_eq!(paths.autostart_file, Path::new("/home/u/.config/autostart/ytray.desktop"));
+        assert_eq!(
+            paths.profiles_dir,
+            Path::new("/home/u/.local/share/ytray/Profiles")
+        );
+        assert_eq!(
+            paths.runtimes_dir,
+            Path::new("/home/u/.local/share/ytray/Runtimes")
+        );
+        assert_eq!(
+            paths.settings_file,
+            Path::new("/home/u/.config/ytray/settings.json")
+        );
+        assert_eq!(
+            paths.instances_file,
+            Path::new("/home/u/.local/share/ytray/instances.json")
+        );
+        assert_eq!(
+            paths.autostart_file,
+            Path::new("/home/u/.config/autostart/ytray.desktop")
+        );
     }
 
     #[test]
     fn honours_xdg_overrides() {
-        let paths = AppPaths::resolve(Some(Path::new("/x/cfg")), Some(Path::new("/x/data")), Path::new("/home/u"));
+        let paths = AppPaths::resolve(
+            Some(Path::new("/x/cfg")),
+            Some(Path::new("/x/data")),
+            Path::new("/home/u"),
+        );
         assert_eq!(paths.settings_file, Path::new("/x/cfg/ytray/settings.json"));
         assert_eq!(paths.runtimes_dir, Path::new("/x/data/ytray/Runtimes"));
     }
@@ -159,38 +187,87 @@ mod tests {
 
     #[test]
     fn treats_empty_xdg_overrides_as_unset() {
-        let paths = AppPaths::resolve(Some(Path::new("")), Some(Path::new("")), Path::new("/home/u"));
+        let paths = AppPaths::resolve(
+            Some(Path::new("")),
+            Some(Path::new("")),
+            Path::new("/home/u"),
+        );
         assert_eq!(paths.config_dir, Path::new("/home/u/.config/ytray"));
         assert_eq!(paths.data_dir, Path::new("/home/u/.local/share/ytray"));
     }
 
     #[test]
     fn ignores_relative_xdg_overrides() {
-        let paths = AppPaths::resolve(Some(Path::new("rel/cfg")), Some(Path::new("rel/data")), Path::new("/home/u"));
+        let paths = AppPaths::resolve(
+            Some(Path::new("rel/cfg")),
+            Some(Path::new("rel/data")),
+            Path::new("/home/u"),
+        );
         assert_eq!(paths.config_dir, Path::new("/home/u/.config/ytray"));
         assert_eq!(paths.data_dir, Path::new("/home/u/.local/share/ytray"));
     }
 
     #[test]
     fn legacy_dir_points_at_dot_ytray() {
-        assert_eq!(AppPaths::legacy_dir(Path::new("/home/u")), Path::new("/home/u/.ytray"));
+        assert_eq!(
+            AppPaths::legacy_dir(Path::new("/home/u")),
+            Path::new("/home/u/.ytray")
+        );
     }
 
     #[test]
-    fn from_env_matches_resolve_for_the_current_environment() {
-        // Mirror the documented environment rules independently of the
-        // implementation helpers.
-        let env_path = |key: &str| {
-            std::env::var_os(key)
-                .filter(|value| !value.is_empty())
-                .map(std::path::PathBuf::from)
+    fn from_env_reads_the_xdg_variables() {
+        let env = |key: &str| match key {
+            "XDG_CONFIG_HOME" => Some(OsString::from("/x/cfg")),
+            "XDG_DATA_HOME" => Some(OsString::from("/x/data")),
+            "HOME" => Some(OsString::from("/home/u")),
+            _ => None,
         };
-        let home = env_path("HOME").unwrap_or_else(|| std::path::PathBuf::from("/"));
-        let expected = AppPaths::resolve(
-            env_path("XDG_CONFIG_HOME").as_deref(),
-            env_path("XDG_DATA_HOME").as_deref(),
-            &home,
+        let paths = AppPaths::from_env_with(env);
+        assert_eq!(paths.config_dir, Path::new("/x/cfg/ytray"));
+        assert_eq!(paths.data_dir, Path::new("/x/data/ytray"));
+        assert_eq!(paths.settings_file, Path::new("/x/cfg/ytray/settings.json"));
+        assert_eq!(paths.runtimes_dir, Path::new("/x/data/ytray/Runtimes"));
+        assert_eq!(
+            paths.instances_file,
+            Path::new("/x/data/ytray/instances.json")
         );
-        assert_eq!(AppPaths::from_env(), expected);
+        assert_eq!(
+            paths.autostart_file,
+            Path::new("/x/cfg/autostart/ytray.desktop")
+        );
+    }
+
+    #[test]
+    fn from_env_reads_home_when_the_xdg_variables_are_unset() {
+        let env = |key: &str| match key {
+            "HOME" => Some(OsString::from("/home/u")),
+            _ => None,
+        };
+        let paths = AppPaths::from_env_with(env);
+        assert_eq!(paths.config_dir, Path::new("/home/u/.config/ytray"));
+        assert_eq!(paths.data_dir, Path::new("/home/u/.local/share/ytray"));
+    }
+
+    #[test]
+    fn from_env_without_any_environment_stays_absolute() {
+        // Neither the XDG overrides nor HOME are available: the layout must
+        // still be absolute instead of hanging off the working directory.
+        let paths = AppPaths::from_env_with(|_| None);
+        assert!(paths.config_dir.is_absolute());
+        assert!(paths.data_dir.is_absolute());
+        assert!(paths.config_dir.ends_with("ytray"));
+        assert!(paths.data_dir.ends_with("ytray"));
+    }
+
+    #[test]
+    fn from_env_uses_the_process_environment() {
+        // Smoke test for the real environment lookup: the layout must be
+        // well-formed whatever the process environment holds.
+        let paths = AppPaths::from_env();
+        assert!(paths.config_dir.ends_with("ytray"));
+        assert!(paths.data_dir.ends_with("ytray"));
+        assert!(paths.settings_file.starts_with(&paths.config_dir));
+        assert!(paths.instances_file.starts_with(&paths.data_dir));
     }
 }
