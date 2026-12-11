@@ -504,7 +504,11 @@ impl PageMcpServer {
             Some(Value::String(expression)) => expression.clone(),
             _ => return tool_error(EXPRESSION_INVALID),
         };
-        if expression.trim().is_empty() || expression.chars().count() > MAX_EXPRESSION_CHARS {
+        // Only the real empty string is refused: the macOS service guards with
+        // `!expression.isEmpty`
+        // (`darwin/Sources/YTray/YTrayMCPService.swift:429-430`), so a string
+        // of blanks is evaluated there.
+        if expression.is_empty() || expression.chars().count() > MAX_EXPRESSION_CHARS {
             return tool_error(EXPRESSION_INVALID);
         }
         let evaluation = match cdp::evaluate_detailed(instance.debug_port, &expression).await {
@@ -2589,7 +2593,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_empty_expression_with_a_running_instance_is_refused_by_the_tool_check() {
+    async fn an_empty_expression_is_refused_by_the_tool_check() {
         let browser = start_fake_browser().await;
         let id = uuid();
         let harness = harness_with(vec![running_instance(&id, browser.port)]);
@@ -2630,7 +2634,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_expression_of_blanks_is_a_tool_error() {
+    async fn an_expression_of_blanks_is_evaluated_like_on_macos() {
+        // The macOS service only refuses the real empty string
+        // (`darwin/Sources/YTray/YTrayMCPService.swift:429-430`): a string of
+        // blanks passes the schema (no `minLength`, `:325`) and is evaluated.
         let browser = start_fake_browser().await;
         let id = uuid();
         let harness = harness_with(vec![running_instance(&id, browser.port)]);
@@ -2640,11 +2647,8 @@ mod tests {
             json!({"expression": "   "}),
         )
         .await;
-        assert_eq!(result["isError"], json!(true));
-        assert_eq!(
-            message_of(&result),
-            message_with("expression 不能为空且不能超过 100000 字符")
-        );
+        assert_eq!(result["isError"], json!(false));
+        assert_eq!(browser.last_expression(), "   ");
     }
 
     #[tokio::test]
