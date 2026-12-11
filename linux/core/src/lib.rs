@@ -8,6 +8,7 @@ pub mod fsutil;
 pub mod identity;
 pub mod instances;
 pub mod paths;
+pub mod runtime;
 pub mod settings;
 
 #[cfg(test)]
