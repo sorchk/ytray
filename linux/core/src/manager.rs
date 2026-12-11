@@ -561,6 +561,22 @@ impl InstanceManager {
                     .insert(facts.id.clone(), process);
                 let instance = facts.into_instance(history, Some(pid), snapshot);
                 if let Err(error) = self.store.upsert(instance.clone()) {
+                    // The store keeps the record in its memory even when the
+                    // write fails, so the memory would report an instance that
+                    // is running while the browser is about to die. The record
+                    // becomes a `failed` one instead (ruling E: a failed
+                    // attempt stays in the history and tells the truth).
+                    let mut failed = instance.clone();
+                    failed.status = InstanceStatus::Failed;
+                    failed.process_id = None;
+                    if let Err(mark_error) = self.store.upsert(failed) {
+                        self.log.error(
+                            "instance.launch",
+                            format!(
+                                "could not mark the unrecorded instance as failed; error={mark_error}"
+                            ),
+                        );
+                    }
                     // A browser whose record could not be written is
                     // unreachable: `stop` finds instances through the store, so
                     // the handle is taken back and the process is stopped here
@@ -1568,6 +1584,64 @@ mod tests {
             .is_none());
     }
 
+    /// The manager does not judge a proxy preset on its own: the address it
+    /// hands to the browser is the address the settings store builds, so an
+    /// IPv6 host is spelled the same way in both places.
+    ///
+    /// The host `1::2::3` is the interesting one. It is not a valid IPv6
+    /// address, but the shared rule accepts every host that looks like a
+    /// bracketed IPv6 literal, so a second and stricter validator inside the
+    /// manager would refuse the preset (or hand the browser an address the
+    /// settings store would never build).
+    #[tokio::test]
+    async fn the_preset_proxy_of_an_ipv6_host_is_the_address_the_settings_store_builds() {
+        for (host, expected) in [
+            ("::1", "http://[::1]:8080"),
+            ("[::1]", "http://[::1]:8080"),
+            ("1::2::3", "http://[1::2::3]:8080"),
+        ] {
+            let settings = LaunchSettings {
+                preset_proxy_host: host.to_string(),
+                preset_proxy_port: 8080,
+                ..LaunchSettings::default()
+            };
+            let harness = harness_with(settings.clone(), vec![sample_runtime()]);
+            harness
+                .manager
+                .open(OpenRequest {
+                    use_proxy: true,
+                    ..request()
+                })
+                .await
+                .expect("the open");
+            // The address the settings store builds is the expected one.
+            let built = build_proxy_address(
+                settings.preset_proxy_scheme,
+                &settings.preset_proxy_host,
+                settings.preset_proxy_port,
+            )
+            .expect("the preset is usable");
+            assert_eq!(built, expected, "the settings store builds {expected}");
+            let plan = harness.launcher.plans().remove(0);
+            let argument = plan
+                .args
+                .iter()
+                .find(|argument| argument.starts_with("--proxy-server="))
+                .expect("the proxy argument")
+                .clone();
+            assert_eq!(
+                argument,
+                format!("--proxy-server={built}"),
+                "the manager uses the address of the settings store: {host}"
+            );
+            assert_eq!(
+                argument,
+                format!("--proxy-server={expected}"),
+                "the address of the preset: {host}"
+            );
+        }
+    }
+
     // ---------------------------------------------------------------------
     // Identity badge
     // ---------------------------------------------------------------------
@@ -1854,6 +1928,57 @@ mod tests {
         assert_eq!(harness.store.list().len(), 2);
     }
 
+    /// A browser whose record cannot be written is unreachable: `stop` finds
+    /// the instances through the store, so the manager stops the browser right
+    /// away instead of leaving it running behind the back of the user.
+    ///
+    /// The store keeps its records in memory first and writes them afterwards,
+    /// so a failing write leaves a `running` record behind unless the manager
+    /// cleans it up: the store must not report an instance that is running
+    /// while nothing runs.
+    #[tokio::test]
+    async fn open_stops_the_browser_when_the_record_cannot_be_written() {
+        let harness = harness();
+        // The instance file is a directory: every write fails with
+        // `Is a directory (os error 21)`.
+        std::fs::create_dir_all(&harness.paths.instances_file)
+            .expect("a directory in place of the instance file");
+        let error = harness
+            .manager
+            .open(request())
+            .await
+            .expect_err("the failing write");
+        assert!(
+            error.to_string().contains("cannot write the instance file"),
+            "the failure keeps its context: {error}"
+        );
+        assert!(
+            error.to_string().contains("Is a directory"),
+            "the failure names the reason: {error}"
+        );
+        // The browser is stopped: the launcher was asked to stop it and the
+        // process is gone.
+        let stopped = harness.launcher.stopped();
+        assert_eq!(stopped.len(), 1, "the browser was stopped: {stopped:?}");
+        assert!(
+            !crate::process::testutil::process_is_running(&stopped[0].to_string()),
+            "the browser of the unrecorded instance is not left running"
+        );
+        // The store does not report a running instance any more.
+        assert!(
+            harness.manager.list(false).is_empty(),
+            "an instance that does not run is not reported as running"
+        );
+        let history = harness.store.list();
+        assert_eq!(history.len(), 1, "the attempt is kept as history");
+        assert_eq!(
+            history[0].status,
+            InstanceStatus::Failed,
+            "the failed attempt is a failed instance"
+        );
+        assert_eq!(history[0].process_id, None);
+    }
+
     // ---------------------------------------------------------------------
     // Stopping
     // ---------------------------------------------------------------------
@@ -2029,6 +2154,58 @@ mod tests {
         let stored = harness.store.list();
         assert_eq!(stored[0].status, InstanceStatus::Stopped);
         assert_eq!(stored[0].process_id, None);
+        let log = log_text(&harness.paths);
+        assert!(
+            log.contains("未发信号"),
+            "the stop explains why no signal was sent: {log}"
+        );
+        // The child is ours to clean up, not the manager's.
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+
+    /// The identity of a browser is its exact `--user-data-dir`: a process
+    /// whose profile only *starts* with the profile of the record belongs to
+    /// somebody else and is never signalled.
+    ///
+    /// A prefix match would kill an unrelated browser that happens to live in
+    /// a directory whose name begins with the profile of the instance.
+    #[tokio::test]
+    async fn stop_leaves_a_process_whose_profile_only_starts_like_ours_alone() {
+        let harness = harness();
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let profile = dir.path().join("profile").to_string_lossy().into_owned();
+        let other_profile = format!("{profile}-other");
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("sleep 30")
+            .arg("sh")
+            .arg(format!("--user-data-dir={other_profile}"))
+            .kill_on_drop(true)
+            .spawn()
+            .expect("a child");
+        let pid = child.id().expect("a pid");
+        wait_for_profile_argument(pid, &other_profile);
+        assert!(
+            !process_owns_profile(pid, &profile),
+            "the profile of the record is only the beginning of the profile of the process"
+        );
+        let id = uuid();
+        let mut instance = record(&id, InstanceStatus::Running, "A");
+        instance.process_id = Some(pid);
+        instance.profile_path = profile;
+        harness.store.upsert(instance).expect("the record");
+        harness
+            .manager
+            .stop(&id, Duration::from_secs(2))
+            .await
+            .expect("the stop is a no-op");
+        assert!(
+            crate::process::testutil::process_is_running(&pid.to_string()),
+            "a process whose profile only starts like ours is never signalled"
+        );
+        let stored = harness.store.list();
+        assert_eq!(stored[0].status, InstanceStatus::Stopped);
         let log = log_text(&harness.paths);
         assert!(
             log.contains("未发信号"),
