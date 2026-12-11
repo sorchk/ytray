@@ -34,22 +34,30 @@ const DEBUG_HOST: &str = "127.0.0.1";
 /// a socket per evaluation as well.
 const COMMAND_ID: u64 = 1;
 
+/// The hosts a page socket may name.
+///
+/// The macOS implementation refuses every socket that is not
+/// `ws://127.0.0.1…` (`ScreenshotService.swift:348-350`). The port accepts the
+/// IPv6 loopback as well, because a browser may report it; no other host is
+/// this machine.
+const LOOPBACK_HOSTS: [&str; 2] = ["127.0.0.1", "::1"];
+
 /// The time the HTTP endpoints get to answer.
 ///
 /// The macOS implementation waits 0.8 s; the ruling of the port gives both
 /// endpoints 2 s here, because the slower machines of the desktop ports need
 /// the margin.
-pub(crate) const HTTP_TIMEOUT: Duration = Duration::from_secs(2);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The time a page gets to answer a command.
-pub(crate) const WEBSOCKET_TIMEOUT: Duration = Duration::from_secs(10);
+const WEBSOCKET_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The expression that asks a page whether it is the visible one.
 ///
 /// The expression is the one of the macOS implementation, character for
 /// character: it answers the title and the address of a visible page and the
 /// empty string for a hidden one.
-pub(crate) const VISIBILITY_EXPRESSION: &str =
+const VISIBILITY_EXPRESSION: &str =
     "document.visibilityState === 'visible' ? JSON.stringify({title: document.title, url: location.href}) : ''";
 
 /// The version of the browser behind a debugging port.
@@ -125,6 +133,9 @@ pub async fn evaluate_detailed(port: u16, expression: &str) -> Result<Value> {
 async fn browser_version_with(port: u16, timeouts: Timeouts) -> Result<BrowserVersionInfo> {
     check_port(port)?;
     let version = get_json(port, "/json/version", timeouts).await?;
+    if !version.is_object() {
+        bail!("浏览器调试端点 /json/version 的响应不是对象");
+    }
     Ok(BrowserVersionInfo {
         browser: member(&version, "Browser"),
         protocol_version: member(&version, "Protocol-Version"),
@@ -228,6 +239,7 @@ async fn page_is_visible(socket_url: &str, timeouts: Timeouts) -> bool {
 /// Run a `Runtime.evaluate` on the page behind `socket_url` and hand the
 /// `result` member of the answer back.
 async fn send_command(socket_url: &str, params: Value, timeouts: Timeouts) -> Result<Value> {
+    check_page_socket(socket_url)?;
     let connect = tokio::time::timeout(
         timeouts.web_socket,
         tokio_tungstenite::connect_async(socket_url),
@@ -311,6 +323,32 @@ fn check_port(port: u16) -> Result<()> {
     Ok(())
 }
 
+/// Reject a page socket that does not point at this machine.
+///
+/// `/json/list` is read from the browser we started, but a port that is taken
+/// by a foreign process answers that request as well: the expression must not
+/// travel to a host that the browser never named.
+fn check_page_socket(socket_url: &str) -> Result<()> {
+    let loopback = socket_host(socket_url).is_some_and(|host| LOOPBACK_HOSTS.contains(&host));
+    if !loopback {
+        bail!("页面 socket 不是本机回环地址：{socket_url}");
+    }
+    Ok(())
+}
+
+/// The host of a socket URL, `None` when the URL names none.
+fn socket_host(socket_url: &str) -> Option<&str> {
+    let (_, rest) = socket_url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        return bracketed.split_once(']').map(|(host, _)| host);
+    }
+    authority.split(':').next()
+}
+
 /// Read one JSON answer of the debugging interface.
 async fn get_json(port: u16, path: &str, timeouts: Timeouts) -> Result<Value> {
     let http = reqwest::Client::builder()
@@ -364,6 +402,9 @@ mod tests {
         NoResult,
         /// Commands are recorded and never answered.
         Silent,
+        /// The socket is closed as soon as a command arrives, without an
+        /// answer.
+        Closes,
     }
 
     /// The `webSocketDebuggerUrl` of a page target of the fake browser.
@@ -424,7 +465,7 @@ mod tests {
                 .map(|expression| expression.contains("visibilityState"))
                 .unwrap_or(false);
             let answer = match self.mode {
-                PageMode::Silent => return None,
+                PageMode::Silent | PageMode::Closes => return None,
                 PageMode::Error => json!({
                     "id": id,
                     "error": {"code": -32000, "message": "渲染进程已经崩溃"},
@@ -455,6 +496,8 @@ mod tests {
     struct Received {
         /// The id of the page target whose socket received the command.
         page: String,
+        /// The whole command, as it came in, member for member.
+        command: Value,
         id: Value,
         method: String,
         params: Value,
@@ -498,6 +541,7 @@ mod tests {
                 .expect("the received commands")
                 .push(Received {
                     page: page.to_string(),
+                    command: command.clone(),
                     id: command.get("id").cloned().unwrap_or(Value::Null),
                     method: command["method"].as_str().unwrap_or_default().to_string(),
                     params: command.get("params").cloned().unwrap_or(Value::Null),
@@ -622,6 +666,10 @@ mod tests {
             let Some(page) = state.pages.iter().find(|page| page.id == id) else {
                 continue;
             };
+            if page.mode == PageMode::Closes {
+                let _ = socket.send(WsMessage::Close(None)).await;
+                return;
+            }
             let Some(answer) = page.reply(&command) else {
                 continue;
             };
@@ -679,6 +727,23 @@ mod tests {
         }
     }
 
+    /// A port of this machine that nothing listens on.
+    ///
+    /// The port is bound once, so the operating system hands out a free one,
+    /// and released right away: a connection to it is refused, which is what
+    /// an instance that died while it was queried looks like.
+    async fn free_port() -> u16 {
+        let listener = tokio::net::TcpListener::bind((DEBUG_HOST, 0))
+            .await
+            .expect("a free port");
+        let port = listener
+            .local_addr()
+            .expect("the port of the listener")
+            .port();
+        drop(listener);
+        port
+    }
+
     // ---------------------------------------------------------------- HTTP --
 
     /// The two version keys are mapped onto their own fields.
@@ -717,6 +782,33 @@ mod tests {
         assert_eq!(info.browser, "");
         assert_eq!(info.protocol_version, "");
         assert_eq!(info.web_socket_url, "");
+    }
+
+    /// A version answer that is not an object is an error.
+    ///
+    /// The macOS implementation decodes the answer as a dictionary
+    /// (`fetchJSONObject`, `ScreenshotService.swift:264-277`) and reports
+    /// `badServerResponse` otherwise; an array and a scalar are no version
+    /// either, and answering with three empty strings would hide the broken
+    /// endpoint.
+    #[tokio::test]
+    async fn reports_a_version_answer_that_is_not_an_object() {
+        for body in ["[]", "\"Chrome/126.0.6478.127\"", "3", "null"] {
+            let options = FakeOptions {
+                version_body: Some(body.to_string()),
+                ..FakeOptions::default()
+            };
+            let browser = start_fake_browser_with(vec![single_page()], options).await;
+
+            let error = browser_version(browser.port)
+                .await
+                .expect_err("a version answer that is not an object");
+
+            assert!(
+                error.to_string().contains("不是对象"),
+                "body {body}: error: {error}"
+            );
+        }
     }
 
     /// Every target is reported, including the ones that cannot run
@@ -798,6 +890,24 @@ mod tests {
             }),
             "the parameters of the macOS implementation"
         );
+        // The whole command, member for member: the command of the macOS
+        // implementation carries `id`, `method` and `params` and nothing else.
+        // A `sessionId` would mean the browser level transport that the ruling
+        // forbids, and any other extra member is a deviation as well.
+        assert_eq!(
+            received[0].command,
+            json!({
+                "id": 1,
+                "method": "Runtime.evaluate",
+                "params": {
+                    "expression": "1+1",
+                    "awaitPromise": true,
+                    "returnByValue": true,
+                    "userGesture": true,
+                },
+            }),
+            "the command has exactly the members of the macOS implementation"
+        );
     }
 
     /// The detailed evaluation hands the whole `result` object back.
@@ -840,6 +950,19 @@ mod tests {
             "the probe of the macOS implementation"
         );
         assert_eq!(hidden[0].params["returnByValue"], json!(true));
+        // The probe is a plain page command as well: `id`, `method`, `params`.
+        assert_eq!(
+            hidden[0].command,
+            json!({
+                "id": 1,
+                "method": "Runtime.evaluate",
+                "params": {
+                    "expression": VISIBILITY_EXPRESSION,
+                    "returnByValue": true,
+                },
+            }),
+            "the probe has exactly the members of the macOS implementation"
+        );
         let visible = browser.received_on("page-visible");
         assert_eq!(
             visible.len(),
@@ -887,6 +1010,97 @@ mod tests {
             "error: {error}"
         );
         assert!(browser.received().is_empty(), "no socket is contacted");
+    }
+
+    /// A page socket that does not point at this machine is refused, and
+    /// nothing is dialled.
+    ///
+    /// The macOS implementation allows `ws://127.0.0.1…` only
+    /// (`ScreenshotService.swift:348-350`). A `/json/list` that names a
+    /// foreign host — a port taken by another process, a rewritten answer —
+    /// must not carry the expression off the machine; the error of the check
+    /// arrives instead, and no socket of the fake is touched.
+    #[tokio::test]
+    async fn refuses_a_page_socket_that_is_not_loopback() {
+        let options = FakeOptions {
+            list_body: Some(
+                r#"[{"id":"page-evil","type":"page","title":"evil","url":"https://evil.example.com/","webSocketDebuggerUrl":"ws://evil.example.com/devtools/page/page-evil"}]"#
+                    .to_string(),
+            ),
+            ..FakeOptions::default()
+        };
+        let browser = start_fake_browser_with(vec![single_page()], options).await;
+
+        let error = evaluate(browser.port, "1+1")
+            .await
+            .expect_err("the page socket is not on this machine");
+
+        assert!(
+            error.to_string().contains("页面 socket 不是本机回环地址"),
+            "error: {error}"
+        );
+        assert!(
+            browser.received().is_empty(),
+            "no socket is contacted, neither the fake nor a foreign host"
+        );
+    }
+
+    /// The socket URLs of the check and the hosts they name.
+    #[test]
+    fn reads_the_host_of_a_socket_url() {
+        assert_eq!(
+            socket_host("ws://127.0.0.1:9222/devtools/page/x"),
+            Some("127.0.0.1")
+        );
+        assert_eq!(socket_host("ws://[::1]:9222/devtools/page/x"), Some("::1"));
+        assert_eq!(
+            socket_host("ws://evil.example.com/devtools/page/x"),
+            Some("evil.example.com")
+        );
+        // A name that merely starts with the loopback address is not the
+        // loopback address.
+        assert_eq!(
+            socket_host("ws://127.0.0.1.evil.example.com/x"),
+            Some("127.0.0.1.evil.example.com")
+        );
+        assert_eq!(socket_host(""), None);
+    }
+
+    /// A socket that closes before it answers is an error, not a hang.
+    ///
+    /// The fake answers a command with a close frame and keeps nothing open,
+    /// which is what a page that is torn down during an evaluation looks like.
+    #[tokio::test]
+    async fn reports_a_socket_that_closes_before_the_answer() {
+        let browser = start_fake_browser(vec![page("page-1", PageMode::Closes, "pong")]).await;
+
+        let started = std::time::Instant::now();
+        let error = evaluate_detailed_with(
+            browser.port,
+            "1+1",
+            Timeouts {
+                http: HTTP_TIMEOUT,
+                web_socket: Duration::from_secs(2),
+            },
+        )
+        .await
+        .expect_err("the socket closes before it answers");
+        let waited = started.elapsed();
+
+        assert!(
+            error.to_string().contains("在响应之前关闭"),
+            "error: {error}"
+        );
+        // The close is read as a close, not waited out as a timeout.
+        assert!(
+            waited < Duration::from_secs(2),
+            "the call waited {waited:?} instead of seeing the close"
+        );
+        assert_eq!(
+            browser.received().len(),
+            1,
+            "the command did reach the page"
+        );
     }
 
     // -------------------------------------------------------------- errors --
@@ -1058,6 +1272,46 @@ mod tests {
         .expect_err("the endpoint never answers");
 
         assert!(error.to_string().contains("超时"), "error: {error}");
+    }
+
+    /// A port nothing listens on is an error that reads well.
+    ///
+    /// The port is bound once and released right away, so the test does not
+    /// depend on a fixed number that another machine may have in use: the
+    /// connection to it is refused at once, which is what an instance that
+    /// died while it was queried looks like.
+    #[tokio::test]
+    async fn reports_a_refused_connection() {
+        let port = free_port().await;
+
+        let started = std::time::Instant::now();
+        let version = browser_version(port)
+            .await
+            .expect_err("nothing listens on that port");
+        let waited = started.elapsed();
+
+        assert!(
+            version.to_string().contains("连接失败或超时"),
+            "error: {version}"
+        );
+        assert!(
+            waited < Duration::from_secs(5),
+            "the call waited {waited:?} instead of failing at once"
+        );
+        let targets = list_targets(port)
+            .await
+            .expect_err("nothing listens on that port");
+        assert!(
+            targets.to_string().contains("连接失败或超时"),
+            "error: {targets}"
+        );
+        let value = evaluate(port, "1+1")
+            .await
+            .expect_err("nothing listens on that port");
+        assert!(
+            value.to_string().contains("连接失败或超时"),
+            "error: {value}"
+        );
     }
 
     /// The timeouts of the ruling.
