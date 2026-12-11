@@ -88,10 +88,10 @@ const CORRUPT_BACKUP_TIMESTAMP_FORMAT: &str = "%Y%m%dT%H%M%SZ";
 /// Errors raised while reading or writing the settings.
 #[derive(Debug, Error)]
 pub enum SettingsError {
-    /// The settings file could not be read.
-    #[error("cannot read the settings file {path}: {source}")]
+    /// The settings file or the credential file could not be read.
+    #[error("cannot read {path}: {source}")]
     Read {
-        /// The path of the settings file.
+        /// The path of the file that could not be read.
         path: PathBuf,
         /// The underlying I/O error.
         source: io::Error,
@@ -515,11 +515,14 @@ impl SettingsStore {
     /// when that file exists. It is merged in on every path, also when the
     /// settings file is missing or corrupt: the password is never lost
     /// together with the settings file.
+    ///
+    /// A credential file that exists but cannot be read is an error, not a
+    /// missing password: a stored password never disappears unnoticed.
     pub fn read(&self) -> Result<LaunchSettings> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(self.with_stored_credential(LaunchSettings::default()));
+                return self.with_stored_credential(LaunchSettings::default());
             }
             Err(error) => {
                 return Err(SettingsError::Read {
@@ -535,11 +538,11 @@ impl SettingsStore {
                 // The file cannot be parsed: keep it as a backup and start
                 // from the defaults instead of losing the settings.
                 self.backup_corrupt_file()?;
-                return Ok(self.with_stored_credential(LaunchSettings::default()));
+                return self.with_stored_credential(LaunchSettings::default());
             }
         };
 
-        Ok(self.with_stored_credential(LaunchSettings::migrate(raw)))
+        self.with_stored_credential(LaunchSettings::migrate(raw))
     }
 
     /// Read the settings from `path`.
@@ -582,21 +585,40 @@ impl SettingsStore {
     /// The password lives in the credential file, so it is merged in on
     /// every path of `read`, also when the settings file is missing or
     /// corrupt: the password never gets lost together with the file.
-    fn with_stored_credential(&self, mut settings: LaunchSettings) -> LaunchSettings {
-        if let Some(password) = self.read_credential() {
+    fn with_stored_credential(&self, mut settings: LaunchSettings) -> Result<LaunchSettings> {
+        if let Some(password) = self.read_credential()? {
             settings.proxy_password = Some(password);
         }
-        settings
+        Ok(settings)
     }
 
     /// Read the live proxy password from the credential file.
-    fn read_credential(&self) -> Option<String> {
-        let bytes = fs::read(self.credential_path()).ok()?;
-        let password = String::from_utf8(bytes).ok()?;
+    ///
+    /// A missing file answers `None`. Every other error is reported: an
+    /// unreadable credential file never looks like a missing one, so a
+    /// stored password cannot silently vanish.
+    fn read_credential(&self) -> Result<Option<String>> {
+        let path = self.credential_path();
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(SettingsError::Read { path, source });
+            }
+        };
+        let password = match String::from_utf8(bytes) {
+            Ok(password) => password,
+            Err(error) => {
+                return Err(SettingsError::Read {
+                    path,
+                    source: io::Error::new(io::ErrorKind::InvalidData, error),
+                });
+            }
+        };
         if password.is_empty() {
-            None
+            Ok(None)
         } else {
-            Some(password)
+            Ok(Some(password))
         }
     }
 
@@ -820,9 +842,9 @@ fn parse_proxy_address(value: &str) -> Option<ProxyEndpoint> {
 /// The host may be an IPv6 literal with or without brackets; the address
 /// always carries the port.
 ///
-/// A host that carries a colon but is no IPv6 literal is malformed: macOS
-/// rejects such a host while it builds the address, and the caller falls
-/// back to the default address.
+/// A host that carries a colon but is no IPv6 literal is not bracketed: the
+/// build fails, and the caller falls back to the default address while the
+/// stored host is kept.
 fn build_proxy_address(scheme: ProxyScheme, host: &str, port: u16) -> Option<String> {
     let host = strip_brackets(host.trim());
     if host.is_empty()
@@ -849,7 +871,7 @@ fn build_proxy_address(scheme: ProxyScheme, host: &str, port: u16) -> Option<Str
 /// An IPv6 literal carries at least two colons (`::1`) and consists of the
 /// hexadecimal digits, the colons and the dots of an IPv4 part. A host that
 /// carries a single colon (`a:b`) is not one: it is a host with a port in
-/// it, and macOS does not accept it as a host.
+/// it, which the address builder does not accept.
 fn is_ipv6_literal(host: &str) -> bool {
     host.matches(':').count() >= 2
         && host
@@ -1313,6 +1335,21 @@ mod tests {
         fs::write(credential_path(dir.path()), "s3cret").unwrap();
         let loaded = super::SettingsStore::load(path).unwrap();
         assert_eq!(loaded.proxy_password.as_deref(), Some("s3cret"));
+    }
+
+    #[test]
+    fn reports_an_error_when_the_credential_file_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory at the place of the credential file cannot be read:
+        // the password is not missing, the file is broken.
+        fs::create_dir(credential_path(dir.path())).unwrap();
+        let error = super::SettingsStore::load(settings_path(dir.path())).unwrap_err();
+        match error {
+            super::SettingsError::Read { path, .. } => {
+                assert_eq!(path, credential_path(dir.path()));
+            }
+            other => panic!("an unreadable credential file must be reported, got {other:?}"),
+        }
     }
 
     #[test]
