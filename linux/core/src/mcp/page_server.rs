@@ -375,6 +375,21 @@ impl PageMcpServer {
             Some(Value::Object(arguments)) => arguments.clone(),
             Some(_) => return Ok(tool_error("arguments 必须为对象")),
         };
+        let Some(definition) = page_tool_definitions()
+            .into_iter()
+            .find(|definition| definition["name"] == json!(name))
+        else {
+            return Err((-32602, format!("Unknown tool: {name}")));
+        };
+        // The arguments are checked before the browser is chosen: an invalid
+        // instance must not silently become "the only running browser".
+        if let Err(message) = validate_arguments(
+            &definition["inputSchema"],
+            &Value::Object(arguments.clone()),
+            "arguments",
+        ) {
+            return Ok(tool_error(&message));
+        }
         match name {
             "list_instances" => Ok(self.list_instances()),
             "get_cdp_info" => Ok(self.get_cdp_info(&arguments).await),
@@ -386,7 +401,7 @@ impl PageMcpServer {
 
     /// The `list_instances` tool.
     fn list_instances(&self) -> Value {
-        let instances: Vec<Value> = self.store.list().iter().map(instance_summary).collect();
+        let instances: Vec<Value> = self.store.running().iter().map(instance_summary).collect();
         tool_success(json!({"instances": instances}))
     }
 
@@ -422,7 +437,11 @@ impl PageMcpServer {
                 "host": CDP_HOST,
                 "port": instance.debug_port,
                 "http_endpoint": format!("http://{CDP_HOST}:{}", instance.debug_port),
-                "version": version.browser,
+                "version": {
+                    "Browser": version.browser,
+                    "Protocol-Version": version.protocol_version,
+                    "webSocketDebuggerUrl": version.web_socket_url,
+                },
                 "targets": targets,
             },
         }))
@@ -434,7 +453,11 @@ impl PageMcpServer {
             None => DEFAULT_MAX_CHARS,
             Some(Value::Number(number)) => match number.as_i64() {
                 Some(value) => value,
-                None => return tool_error(MAX_CHARS_INVALID),
+                // A whole number that JSON wrote as a float is a whole number.
+                None => match number.as_f64() {
+                    Some(value) if value.fract() == 0.0 => value as i64,
+                    _ => return tool_error(MAX_CHARS_INVALID),
+                },
             },
             Some(_) => return tool_error(MAX_CHARS_INVALID),
         };
@@ -485,7 +508,7 @@ pub fn page_tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "list_instances",
-            "description": "List the YTray browser instances and their state.",
+            "description": "List browser instances currently opened by the user in YTray. Sensitive launch settings and profile paths are omitted.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -500,7 +523,7 @@ pub fn page_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "get_cdp_info",
-            "description": "Get the Chrome DevTools Protocol endpoint and the targets of a YTray browser instance.",
+            "description": "Get the localhost CDP endpoint, browser version metadata, and open targets for a running YTray instance.",
             "inputSchema": {
                 "type": "object",
                 "properties": {"instance_id": instance_id_property()},
@@ -515,7 +538,7 @@ pub fn page_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "get_page_content",
-            "description": "Read the title, the address and the text of the page a YTray browser instance shows.",
+            "description": "Read the title, URL, visible text, and optionally HTML of the active page in a running YTray browser.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -542,7 +565,7 @@ pub fn page_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "evaluate_javascript",
-            "description": "Evaluate a JavaScript expression in the page a YTray browser instance shows.",
+            "description": "Execute JavaScript in the active page of a running YTray browser and return the CDP Runtime.evaluate result.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -573,7 +596,118 @@ fn instance_id_property() -> Value {
     })
 }
 
+/// The message of an argument that does not fit the schema of the tool.
+fn invalid_arguments(path: &str) -> String {
+    format!("{path} 不符合工具参数定义")
+}
+
+/// Check the arguments of a tool against the schema the tool publishes.
+///
+/// The rules are the ones of the macOS service: an unknown key, a missing
+/// required key, a value of the wrong type or a value out of the range of
+/// the schema make the arguments invalid. The path of the message names the
+/// place of the fault: `arguments` for the whole set of arguments and
+/// `arguments.<key>` for one of its members.
+fn validate_arguments(schema: &Value, value: &Value, path: &str) -> Result<(), String> {
+    if let Some(choices) = schema.get("enum").and_then(Value::as_array) {
+        let chosen = value.as_str();
+        if !choices.iter().any(|choice| choice.as_str() == chosen) {
+            return Err(invalid_arguments(path));
+        }
+    }
+    match schema.get("type").and_then(Value::as_str) {
+        Some("object") => {
+            let Some(object) = value.as_object() else {
+                return Err(invalid_arguments(path));
+            };
+            let properties = schema.get("properties").and_then(Value::as_object);
+            if schema.get("additionalProperties").and_then(Value::as_bool) == Some(false)
+                && !object.keys().all(|key| {
+                    properties
+                        .map(|properties| properties.contains_key(key))
+                        .unwrap_or(false)
+                })
+            {
+                return Err(invalid_arguments(path));
+            }
+            if let Some(required) = schema.get("required").and_then(Value::as_array) {
+                if required
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|key| !object.contains_key(key))
+                {
+                    return Err(invalid_arguments(path));
+                }
+            }
+            for (key, child) in object {
+                if let Some(definition) = properties.and_then(|properties| properties.get(key)) {
+                    validate_arguments(definition, child, &format!("{path}.{key}"))?;
+                }
+            }
+        }
+        Some("string") => {
+            let Some(text) = value.as_str() else {
+                return Err(invalid_arguments(path));
+            };
+            let max_length = schema
+                .get("maxLength")
+                .and_then(Value::as_u64)
+                .unwrap_or(MAX_EXPRESSION_CHARS as u64);
+            if text.encode_utf16().count() as u64 > max_length {
+                return Err(invalid_arguments(path));
+            }
+        }
+        Some("boolean") => {
+            if !value.is_boolean() {
+                return Err(invalid_arguments(path));
+            }
+        }
+        Some("integer") | Some("number") => {
+            // A number is never a boolean, and `as_f64` refuses the booleans.
+            let Some(number) = value.as_f64() else {
+                return Err(invalid_arguments(path));
+            };
+            if !number.is_finite() {
+                return Err(invalid_arguments(path));
+            }
+            if schema.get("type").and_then(Value::as_str) == Some("integer")
+                && number.round() != number
+            {
+                return Err(invalid_arguments(path));
+            }
+            if let Some(minimum) = schema.get("minimum").and_then(Value::as_f64) {
+                if number < minimum {
+                    return Err(invalid_arguments(path));
+                }
+            }
+            if let Some(maximum) = schema.get("maximum").and_then(Value::as_f64) {
+                if number > maximum {
+                    return Err(invalid_arguments(path));
+                }
+            }
+        }
+        Some("array") => {
+            let Some(items) = value.as_array() else {
+                return Err(invalid_arguments(path));
+            };
+            if items.len() > 20 {
+                return Err(invalid_arguments(path));
+            }
+            if let Some(item) = schema.get("items") {
+                for child in items {
+                    validate_arguments(item, child, &format!("{path}[]"))?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// The summary of one instance.
+///
+/// The macOS service never reports a missing value as `null`: a process
+/// without a number is `0` and a missing text is the empty string.
 fn instance_summary(instance: &BrowserInstance) -> Value {
     json!({
         "id": instance.id,
@@ -584,12 +718,12 @@ fn instance_summary(instance: &BrowserInstance) -> Value {
             "version": instance.runtime_version,
             "kind": instance.runtime_kind,
         },
-        "process_id": instance.process_id,
+        "process_id": instance.process_id.unwrap_or(0),
         "cdp_host": CDP_HOST,
         "cdp_port": instance.debug_port,
-        "page_title": instance.last_page_title,
-        "page_url": instance.last_page_url,
-        "started_at": instance.started_at,
+        "page_title": instance.last_page_title.clone().unwrap_or_default(),
+        "page_url": instance.last_page_url.clone().unwrap_or_default(),
+        "started_at": instance.started_at.clone().unwrap_or_default(),
     })
 }
 
@@ -812,6 +946,8 @@ fn text_response(status: StatusCode, message: &str) -> Response {
 }
 
 /// The answer of a request that carries no usable token.
+///
+/// The macOS service answers with the challenge alone: the body is empty.
 fn unauthorized_response() -> Response {
     Response::builder()
         .status(StatusCode::UNAUTHORIZED)
@@ -819,18 +955,19 @@ fn unauthorized_response() -> Response {
             header::WWW_AUTHENTICATE,
             format!("Bearer realm=\"{REALM}\""),
         )
-        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .body(Body::from("Unauthorized"))
+        .body(Body::empty())
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 /// The answer of a request that uses another method.
+///
+/// The macOS service answers with the list of the methods alone: the body is
+/// empty.
 fn method_not_allowed_response() -> Response {
     Response::builder()
         .status(StatusCode::METHOD_NOT_ALLOWED)
         .header(header::ALLOW, "POST")
-        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .body(Body::from("Method Not Allowed"))
+        .body(Body::empty())
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
@@ -1133,6 +1270,11 @@ mod tests {
             .to_string()
     }
 
+    /// The text of a tool result that carries one message.
+    fn message_with(text: &str) -> String {
+        serde_json::to_string_pretty(&json!({"error": text})).unwrap_or_default()
+    }
+
     // ---------------------------------------------------------------------
     // The HTTP layer
     // ---------------------------------------------------------------------
@@ -1155,6 +1297,33 @@ mod tests {
         );
         let (status, _, body) = call(&harness.server, request).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, "Not Found");
+    }
+
+    #[tokio::test]
+    async fn a_text_answer_carries_the_content_type_of_the_macos_service() {
+        let harness = harness();
+        let request = build_request(
+            "POST",
+            "/other",
+            &[
+                ("host", HOST),
+                ("content-type", "application/json"),
+                (
+                    "authorization",
+                    format!("Bearer {}", harness.token).as_str(),
+                ),
+            ],
+            "{}",
+        );
+        let (status, headers, body) = call(&harness.server, request).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/plain; charset=utf-8")
+        );
         assert_eq!(body, "Not Found");
     }
 
@@ -1302,13 +1471,18 @@ mod tests {
             &[("host", HOST), ("content-type", "application/json")],
             r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
         );
-        let (status, headers, _) = call(&harness.server, request).await;
+        let (status, headers, body) = call(&harness.server, request).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(
             headers
                 .get(header::WWW_AUTHENTICATE)
                 .and_then(|value| value.to_str().ok()),
             Some("Bearer realm=\"YTray MCP\"")
+        );
+        assert!(body.is_empty(), "the body of a refusal was {body}");
+        assert!(
+            headers.get(header::CONTENT_TYPE).is_none(),
+            "the refusal of the macOS service carries no content type"
         );
     }
 
@@ -1379,13 +1553,18 @@ mod tests {
             ],
             "",
         );
-        let (status, headers, _) = call(&harness.server, request).await;
+        let (status, headers, body) = call(&harness.server, request).await;
         assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(
             headers
                 .get(header::ALLOW)
                 .and_then(|value| value.to_str().ok()),
             Some("POST")
+        );
+        assert!(body.is_empty(), "the body of a refusal was {body}");
+        assert!(
+            headers.get(header::CONTENT_TYPE).is_none(),
+            "the refusal of the macOS service carries no content type"
         );
     }
 
@@ -1666,6 +1845,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn initialize_falls_back_to_2025_11_25_when_the_version_is_not_a_string() {
+        let harness = harness();
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": 20251125},
+        });
+        let answer = call_json(&harness.server, post(&harness, &body)).await;
+        assert_eq!(answer["result"]["protocolVersion"], json!("2025-11-25"));
+    }
+
+    #[tokio::test]
     async fn initialize_echoes_a_supported_version() {
         let harness = harness();
         for version in SUPPORTED_PROTOCOL_VERSIONS {
@@ -1736,9 +1928,50 @@ mod tests {
         let expected = page_tool_definitions();
         assert_eq!(tools, &expected);
         for tool in tools {
-            assert!(tool["description"].is_string());
+            let description = match tool["name"].as_str().unwrap_or_default() {
+                "list_instances" => "List browser instances currently opened by the user in YTray. Sensitive launch settings and profile paths are omitted.",
+                "get_cdp_info" => "Get the localhost CDP endpoint, browser version metadata, and open targets for a running YTray instance.",
+                "get_page_content" => "Read the title, URL, visible text, and optionally HTML of the active page in a running YTray browser.",
+                "evaluate_javascript" => "Execute JavaScript in the active page of a running YTray browser and return the CDP Runtime.evaluate result.",
+                other => panic!("the tool {other} must not exist"),
+            };
+            assert_eq!(tool["description"], json!(description));
             assert_eq!(tool["inputSchema"]["type"], json!("object"));
             assert_eq!(tool["inputSchema"]["additionalProperties"], json!(false));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_tools_carry_the_descriptions_of_the_macos_service() {
+        let tools = page_tool_definitions();
+        let expected = [
+            (
+                "list_instances",
+                "List browser instances currently opened by the user in YTray. Sensitive launch settings and profile paths are omitted.",
+            ),
+            (
+                "get_cdp_info",
+                "Get the localhost CDP endpoint, browser version metadata, and open targets for a running YTray instance.",
+            ),
+            (
+                "get_page_content",
+                "Read the title, URL, visible text, and optionally HTML of the active page in a running YTray browser.",
+            ),
+            (
+                "evaluate_javascript",
+                "Execute JavaScript in the active page of a running YTray browser and return the CDP Runtime.evaluate result.",
+            ),
+        ];
+        for (name, description) in expected {
+            let tool = tools
+                .iter()
+                .find(|tool| tool["name"] == json!(name))
+                .unwrap_or_else(|| panic!("the tool {name} must exist"));
+            assert_eq!(
+                tool["description"],
+                json!(description),
+                "the description of {name} must be the one of the macOS service"
+            );
         }
     }
 
@@ -1885,6 +2118,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_instances_lists_only_the_running_instances() {
+        let running_id = uuid();
+        let mut stopped = BrowserInstance::sample(&uuid());
+        stopped.status = InstanceStatus::Stopped;
+        stopped.debug_port = 9333;
+        let harness = harness_with(vec![running_instance(&running_id, 9222), stopped]);
+        let result = tool_call(&harness, "list_instances", json!({})).await;
+        assert_eq!(result["isError"], json!(false));
+        let instances = result["structuredContent"]["instances"]
+            .as_array()
+            .expect("the instances");
+        assert_eq!(instances.len(), 1, "a stopped instance must not be listed");
+        assert_eq!(instances[0]["id"], json!(running_id));
+    }
+
+    #[tokio::test]
     async fn the_instance_summary_carries_exactly_the_keys_of_the_contract() {
         let id = uuid();
         let harness = harness_with(vec![running_instance(&id, 9222)]);
@@ -1921,6 +2170,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_instance_summary_fills_the_missing_values_the_way_the_macos_service_does() {
+        let mut instance = running_instance(&uuid(), 9222);
+        instance.process_id = None;
+        instance.last_page_title = None;
+        instance.last_page_url = None;
+        instance.started_at = None;
+        let harness = harness_with(vec![instance]);
+        let result = tool_call(&harness, "list_instances", json!({})).await;
+        let summary = result["structuredContent"]["instances"][0].clone();
+        assert_eq!(summary["process_id"], json!(0));
+        assert_eq!(summary["page_title"], json!(""));
+        assert_eq!(summary["page_url"], json!(""));
+        assert_eq!(summary["started_at"], json!(""));
+    }
+
+    #[tokio::test]
+    async fn the_instance_summary_carries_the_values_of_the_instance() {
+        let mut instance = running_instance(&uuid(), 9222);
+        instance.process_id = Some(4242);
+        instance.last_page_title = Some("Example Domain".to_string());
+        instance.last_page_url = Some("https://example.test/".to_string());
+        instance.started_at = Some("2026-12-11T12:00:00Z".to_string());
+        let harness = harness_with(vec![instance]);
+        let result = tool_call(&harness, "list_instances", json!({})).await;
+        let summary = result["structuredContent"]["instances"][0].clone();
+        assert_eq!(summary["process_id"], json!(4242));
+        assert_eq!(summary["page_title"], json!("Example Domain"));
+        assert_eq!(summary["page_url"], json!("https://example.test/"));
+        assert_eq!(summary["started_at"], json!("2026-12-11T12:00:00Z"));
+    }
+
+    #[tokio::test]
     async fn get_cdp_info_reports_the_endpoint_and_the_targets() {
         let browser = start_fake_browser().await;
         let id = uuid();
@@ -1934,7 +2215,21 @@ mod tests {
             cdp["http_endpoint"],
             json!(format!("http://127.0.0.1:{}", browser.port))
         );
-        assert_eq!(cdp["version"], json!("Chrome/126.0.6478.127"));
+        assert_eq!(
+            cdp["version"],
+            json!({
+                "Browser": "Chrome/126.0.6478.127",
+                "Protocol-Version": "1.3",
+                "webSocketDebuggerUrl": format!(
+                    "ws://127.0.0.1:{}/devtools/browser/browser-1",
+                    browser.port
+                ),
+            })
+        );
+        assert!(
+            cdp["version"].is_object(),
+            "the version must be the object of the browser"
+        );
         let targets = cdp["targets"].as_array().expect("the targets");
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0]["id"], json!("page-1"));
@@ -2084,14 +2379,114 @@ mod tests {
             assert_eq!(result["isError"], json!(true));
             assert_eq!(
                 message_of(&result),
-                serde_json::to_string_pretty(&json!({"error": MAX_CHARS_INVALID}))
-                    .unwrap_or_default()
+                message_with("arguments.max_chars 不符合工具参数定义")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_max_chars_that_is_not_an_integer_is_a_tool_error() {
+        let browser = start_fake_browser().await;
+        let id = uuid();
+        let harness = harness_with(vec![running_instance(&id, browser.port)]);
+        for value in [json!(1.5), json!("1000"), json!(null), json!(true)] {
+            let result = tool_call(&harness, "get_page_content", json!({"max_chars": value})).await;
+            assert_eq!(result["isError"], json!(true));
+            assert_eq!(
+                message_of(&result),
+                message_with("arguments.max_chars 不符合工具参数定义")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_include_html_that_is_not_a_boolean_is_a_tool_error() {
+        let browser = start_fake_browser().await;
+        let id = uuid();
+        let harness = harness_with(vec![running_instance(&id, browser.port)]);
+        for value in [json!("true"), json!(1), json!(0)] {
+            let result =
+                tool_call(&harness, "get_page_content", json!({"include_html": value})).await;
+            assert_eq!(result["isError"], json!(true));
+            assert_eq!(
+                message_of(&result),
+                message_with("arguments.include_html 不符合工具参数定义")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_instance_id_that_is_not_a_string_is_a_tool_error() {
+        let browser = start_fake_browser().await;
+        let id = uuid();
+        let harness = harness_with(vec![running_instance(&id, browser.port)]);
+        for value in [json!(42), json!(null), json!(["id"])] {
+            let result = tool_call(&harness, "get_cdp_info", json!({"instance_id": value})).await;
+            assert_eq!(result["isError"], json!(true));
+            assert_eq!(
+                message_of(&result),
+                message_with("arguments.instance_id 不符合工具参数定义")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_argument_is_a_tool_error() {
+        let harness = harness();
+        for name in ["list_instances", "get_cdp_info", "get_page_content"] {
+            let result = tool_call(&harness, name, json!({"unknown": true})).await;
+            assert_eq!(result["isError"], json!(true));
+            assert_eq!(
+                message_of(&result),
+                message_with("arguments 不符合工具参数定义")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_expression_is_a_tool_error() {
+        let harness = harness();
+        let result = tool_call(&harness, "evaluate_javascript", json!({})).await;
+        assert_eq!(result["isError"], json!(true));
+        assert_eq!(
+            message_of(&result),
+            message_with("arguments 不符合工具参数定义")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_expression_that_is_not_a_string_is_a_tool_error() {
+        let harness = harness();
+        for value in [json!(42), json!(null), json!(true), json!(["1 + 1"])] {
+            let result = tool_call(
+                &harness,
+                "evaluate_javascript",
+                json!({"expression": value}),
+            )
+            .await;
+            assert_eq!(result["isError"], json!(true));
+            assert_eq!(
+                message_of(&result),
+                message_with("arguments.expression 不符合工具参数定义")
             );
         }
     }
 
     #[tokio::test]
     async fn an_empty_expression_is_a_tool_error() {
+        let browser = start_fake_browser().await;
+        let id = uuid();
+        let harness = harness_with(vec![running_instance(&id, browser.port)]);
+        let result = tool_call(&harness, "evaluate_javascript", json!({"expression": ""})).await;
+        assert_eq!(result["isError"], json!(true));
+        assert_eq!(
+            message_of(&result),
+            message_with("expression 不能为空且不能超过 100000 字符")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_expression_of_blanks_is_a_tool_error() {
         let browser = start_fake_browser().await;
         let id = uuid();
         let harness = harness_with(vec![running_instance(&id, browser.port)]);
@@ -2104,7 +2499,7 @@ mod tests {
         assert_eq!(result["isError"], json!(true));
         assert_eq!(
             message_of(&result),
-            serde_json::to_string_pretty(&json!({"error": EXPRESSION_INVALID})).unwrap_or_default()
+            message_with("expression 不能为空且不能超过 100000 字符")
         );
     }
 
@@ -2123,8 +2518,65 @@ mod tests {
         assert_eq!(result["isError"], json!(true));
         assert_eq!(
             message_of(&result),
-            serde_json::to_string_pretty(&json!({"error": EXPRESSION_INVALID})).unwrap_or_default()
+            message_with("arguments.expression 不符合工具参数定义")
         );
+    }
+
+    #[tokio::test]
+    async fn an_expression_of_the_maximum_length_is_accepted() {
+        let browser = start_fake_browser().await;
+        let id = uuid();
+        let harness = harness_with(vec![running_instance(&id, browser.port)]);
+        let expression = "a".repeat(MAX_EXPRESSION_CHARS);
+        let result = tool_call(
+            &harness,
+            "evaluate_javascript",
+            json!({"expression": expression}),
+        )
+        .await;
+        assert_eq!(result["isError"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn the_arguments_are_checked_before_the_instance_is_chosen() {
+        let browser = start_fake_browser().await;
+        let id = uuid();
+        let harness = harness_with(vec![running_instance(&id, browser.port)]);
+        let result = tool_call(&harness, "evaluate_javascript", json!({"expression": 42})).await;
+        assert_eq!(result["isError"], json!(true));
+        assert_eq!(
+            message_of(&result),
+            message_with("arguments.expression 不符合工具参数定义")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_json_rpc_errors_are_answered_with_http_200() {
+        let harness = harness();
+        let request = build_request(
+            "POST",
+            "/mcp",
+            &[
+                ("host", HOST),
+                ("content-type", "application/json"),
+                (
+                    "authorization",
+                    format!("Bearer {}", harness.token).as_str(),
+                ),
+            ],
+            "{not json}",
+        );
+        let (status, headers, body) = call(&harness.server, request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json")
+        );
+        let answer: Value = serde_json::from_str(&body).expect("an answer");
+        assert_eq!(answer["error"]["code"], json!(-32700));
+        assert_eq!(answer["error"]["message"], json!("Parse error"));
     }
 
     #[tokio::test]
