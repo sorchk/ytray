@@ -10,6 +10,7 @@ pub mod identity;
 pub mod instances;
 pub mod launcher;
 pub mod manager;
+pub mod mcp;
 pub mod paths;
 pub mod process;
 pub mod runtime;
