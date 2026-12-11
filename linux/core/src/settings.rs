@@ -247,9 +247,14 @@ pub struct LaunchSettings {
     /// The version of the configuration format.
     pub configuration_version: u32,
     /// The runtime used when the user did not pick one.
+    ///
+    /// The key is left out of the file while no runtime is picked: the
+    /// macOS encoder writes the key only when it has a value, so both
+    /// platforms write the same file.
     #[serde(
         rename = "defaultRuntimeID",
-        serialize_with = "json_format::uuid_option_uppercase::serialize"
+        serialize_with = "json_format::uuid_option_uppercase::serialize",
+        skip_serializing_if = "Option::is_none"
     )]
     pub default_runtime_id: Option<Uuid>,
     /// The directory that holds the browser profiles.
@@ -266,6 +271,14 @@ pub struct LaunchSettings {
     /// It is never written to `settings.json`: the password lives in the
     /// credential file next to it, and the macOS model never persists it
     /// either.
+    ///
+    /// The value decides what happens to the credential file when the
+    /// settings are saved:
+    ///
+    /// * `Some(password)` stores the password,
+    /// * `Some("")` clears the stored password,
+    /// * `None` means that the caller does not know the password and keeps
+    ///   the stored one.
     #[serde(skip)]
     pub proxy_password: Option<String>,
     /// The ready to use proxy address of the preset.
@@ -499,12 +512,14 @@ impl SettingsStore {
     /// * Every other I/O failure is reported.
     ///
     /// The live proxy password is merged back in from the credential file
-    /// when that file exists.
+    /// when that file exists. It is merged in on every path, also when the
+    /// settings file is missing or corrupt: the password is never lost
+    /// together with the settings file.
     pub fn read(&self) -> Result<LaunchSettings> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(LaunchSettings::default());
+                return Ok(self.with_stored_credential(LaunchSettings::default()));
             }
             Err(error) => {
                 return Err(SettingsError::Read {
@@ -520,15 +535,11 @@ impl SettingsStore {
                 // The file cannot be parsed: keep it as a backup and start
                 // from the defaults instead of losing the settings.
                 self.backup_corrupt_file()?;
-                return Ok(LaunchSettings::default());
+                return Ok(self.with_stored_credential(LaunchSettings::default()));
             }
         };
 
-        let mut settings = LaunchSettings::migrate(raw);
-        if let Some(password) = self.read_credential() {
-            settings.proxy_password = Some(password);
-        }
-        Ok(settings)
+        Ok(self.with_stored_credential(LaunchSettings::migrate(raw)))
     }
 
     /// Read the settings from `path`.
@@ -544,6 +555,17 @@ impl SettingsStore {
     /// The settings file is written atomically and with mode `0600`. The
     /// live proxy password is not part of it: it is written to the
     /// credential file next to it, also with mode `0600`.
+    ///
+    /// The password of `settings.proxy_password` decides what happens to
+    /// the credential file:
+    ///
+    /// * `Some(password)` stores the password,
+    /// * `Some("")` clears the stored password: the credential file is
+    ///   removed,
+    /// * `None` means that the caller does not know the password — a
+    ///   settings object that was never read back from the store. The
+    ///   stored password is kept then, so saving settings that never
+    ///   carried the password cannot destroy it.
     pub fn save(&self, settings: &LaunchSettings) -> Result<()> {
         let mut stored = settings.clone();
         // The file always carries the current version, so a reader never has
@@ -553,6 +575,18 @@ impl SettingsStore {
         write_private_atomic(&self.path, text.as_bytes())?;
         write_credential(&self.credential_path(), settings.proxy_password.as_deref())?;
         Ok(())
+    }
+
+    /// Merge the stored proxy password into the settings.
+    ///
+    /// The password lives in the credential file, so it is merged in on
+    /// every path of `read`, also when the settings file is missing or
+    /// corrupt: the password never gets lost together with the file.
+    fn with_stored_credential(&self, mut settings: LaunchSettings) -> LaunchSettings {
+        if let Some(password) = self.read_credential() {
+            settings.proxy_password = Some(password);
+        }
+        settings
     }
 
     /// Read the live proxy password from the credential file.
@@ -785,6 +819,10 @@ fn parse_proxy_address(value: &str) -> Option<ProxyEndpoint> {
 ///
 /// The host may be an IPv6 literal with or without brackets; the address
 /// always carries the port.
+///
+/// A host that carries a colon but is no IPv6 literal is malformed: macOS
+/// rejects such a host while it builds the address, and the caller falls
+/// back to the default address.
 fn build_proxy_address(scheme: ProxyScheme, host: &str, port: u16) -> Option<String> {
     let host = strip_brackets(host.trim());
     if host.is_empty()
@@ -796,11 +834,27 @@ fn build_proxy_address(scheme: ProxyScheme, host: &str, port: u16) -> Option<Str
         return None;
     }
     let host = if host.contains(':') {
+        if !is_ipv6_literal(host) {
+            return None;
+        }
         format!("[{host}]")
     } else {
         host.to_string()
     };
     Some(format!("{scheme}://{host}:{port}"))
+}
+
+/// Whether the host is an IPv6 literal.
+///
+/// An IPv6 literal carries at least two colons (`::1`) and consists of the
+/// hexadecimal digits, the colons and the dots of an IPv4 part. A host that
+/// carries a single colon (`a:b`) is not one: it is a host with a port in
+/// it, and macOS does not accept it as a host.
+fn is_ipv6_literal(host: &str) -> bool {
+    host.matches(':').count() >= 2
+        && host
+            .chars()
+            .all(|character| character.is_ascii_hexdigit() || character == ':' || character == '.')
 }
 
 /// Split the authority of an address into its host and its optional port.
@@ -868,13 +922,17 @@ fn write_private_atomic(path: &Path, contents: &[u8]) -> Result<()> {
             })?;
         }
     }
-    let temporary = temporary_path_for(path);
+    let (temporary, mut file) =
+        create_temporary_file(path).map_err(|source| SettingsError::Write {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let temporary_path = temporary.clone();
     let written = (|| -> io::Result<()> {
-        let mut file = create_private_file(&temporary)?;
         file.write_all(contents)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temporary, path)
+        fs::rename(&temporary_path, path)
     })();
     if written.is_err() {
         let _ = fs::remove_file(&temporary);
@@ -887,27 +945,67 @@ fn write_private_atomic(path: &Path, contents: &[u8]) -> Result<()> {
 
 /// Write the credential file that holds the live proxy password.
 ///
-/// An empty password removes the file: a cleared password must not stay on
-/// the disk.
+/// The password decides what happens to the file:
+///
+/// * a password is written to it,
+/// * an empty password removes it: a cleared password must not stay on
+///   the disk,
+/// * a missing password leaves the stored one alone: the caller simply
+///   does not know it.
 fn write_credential(path: &Path, password: Option<&str>) -> Result<()> {
     match password {
         Some(password) if !password.is_empty() => write_private_atomic(path, password.as_bytes()),
-        _ => match fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(source) => Err(SettingsError::Write {
-                path: path.to_path_buf(),
-                source,
-            }),
-        },
+        Some(_) => remove_credential(path),
+        None => Ok(()),
     }
 }
 
+/// Remove the credential file.
+fn remove_credential(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(SettingsError::Write {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// The number of names that are tried for a temporary file.
+const TEMPORARY_FILE_ATTEMPTS: u32 = 32;
+
+/// Create the temporary file a private file is written to.
+///
+/// The file is created, never opened: an existing file is never truncated,
+/// so a file that holds a secret cannot be clobbered by a process that
+/// picked the same name. A name that is taken is skipped.
+fn create_temporary_file(path: &Path) -> io::Result<(PathBuf, File)> {
+    for counter in 0..TEMPORARY_FILE_ATTEMPTS {
+        let candidate = temporary_path_for(path, counter);
+        match create_private_file(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("no free temporary file name for {}", path.display()),
+    ))
+}
+
 /// The path of the temporary file a settings file is written to.
-fn temporary_path_for(path: &Path) -> PathBuf {
+///
+/// The name carries the process id and the time, so two processes rarely
+/// pick the same name. `counter` separates the names of one process.
+fn temporary_path_for(path: &Path, counter: u32) -> PathBuf {
     let name = file_name_of(path);
     let stamp = Utc::now().timestamp_nanos_opt().unwrap_or_default();
-    path.with_file_name(format!("{name}.tmp-{}-{stamp}", std::process::id()))
+    path.with_file_name(format!(
+        "{name}.tmp-{}-{stamp}-{counter}",
+        std::process::id()
+    ))
 }
 
 /// Create a directory with owner only permissions.
@@ -919,30 +1017,38 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
     builder.recursive(true);
     builder.mode(PRIVATE_DIR_MODE);
     builder.create(path)?;
-    restrict_permissions(path, PRIVATE_DIR_MODE);
-    Ok(())
+    restrict_permissions(path, PRIVATE_DIR_MODE)
 }
 
 /// Create a file with owner only permissions.
+///
+/// The file is created, never opened: an existing file is never truncated.
 fn create_private_file(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
-    options.create(true).write(true).truncate(true);
+    options.write(true).create_new(true);
     options.mode(PRIVATE_FILE_MODE);
     let file = options.open(path)?;
     // The mode only applies to a file that this call creates and it is
     // filtered through the process umask, so the mode of the file is set
     // explicitly as well: an existing file must never keep a wider mode.
-    restrict_permissions(path, PRIVATE_FILE_MODE);
+    if let Err(error) = restrict_permissions(path, PRIVATE_FILE_MODE) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
     Ok(file)
 }
 
 /// Restrict `path` to `mode`.
-fn restrict_permissions(path: &Path, mode: u32) {
-    if let Ok(metadata) = fs::metadata(path) {
-        if metadata.permissions().mode() & 0o777 != mode {
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
-        }
+///
+/// The error of the change is reported: a file that cannot be made
+/// private is not used, neither for the settings nor for the credential.
+fn restrict_permissions(path: &Path, mode: u32) -> io::Result<()> {
+    let metadata = fs::metadata(path)?;
+    if metadata.permissions().mode() & 0o777 != mode {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -969,6 +1075,21 @@ mod tests {
 
     fn stamp() -> chrono::DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 12, 11, 13, 24, 0).unwrap()
+    }
+
+    /// The time a corrupt backup was made, taken from its name.
+    ///
+    /// The name carries the time as `settings.json.corrupt-<time>`, for
+    /// example `settings.json.corrupt-20261211T131500Z`. A second backup
+    /// inside the same second is numbered.
+    fn corrupt_backup_timestamp(name: &str) -> i64 {
+        let stamp = name
+            .strip_prefix("settings.json.corrupt-")
+            .unwrap_or_else(|| panic!("unexpected backup name: {name}"));
+        let stamp = stamp.split('-').next().unwrap_or(stamp);
+        let parsed = chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%dT%H%M%SZ")
+            .unwrap_or_else(|error| panic!("unexpected backup name {name}: {error}"));
+        chrono::Utc.from_utc_datetime(&parsed).timestamp()
     }
 
     #[test]
@@ -1092,6 +1213,22 @@ mod tests {
     }
 
     #[test]
+    fn leaves_the_default_runtime_id_out_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = settings_path(dir.path());
+        super::SettingsStore::new(path.clone())
+            .save(&LaunchSettings::default())
+            .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("defaultRuntimeID"),
+            "the key must be left out while no runtime is picked: {text}"
+        );
+        let loaded = super::SettingsStore::load(path).unwrap();
+        assert_eq!(loaded.default_runtime_id, None);
+    }
+
+    #[test]
     fn accepts_lower_case_uuids_on_the_way_in() {
         let raw = json!({
             "configurationVersion": 5,
@@ -1156,6 +1293,68 @@ mod tests {
             r#"{"configurationVersion":5,"proxyPassword":"leaked"}"#,
         )
         .unwrap();
+        let loaded = super::SettingsStore::load(path).unwrap();
+        assert_eq!(loaded.proxy_password, None);
+    }
+
+    #[test]
+    fn merges_the_stored_password_when_the_settings_file_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(credential_path(dir.path()), "s3cret").unwrap();
+        let loaded = super::SettingsStore::load(settings_path(dir.path())).unwrap();
+        assert_eq!(loaded.proxy_password.as_deref(), Some("s3cret"));
+    }
+
+    #[test]
+    fn merges_the_stored_password_when_the_settings_file_is_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = settings_path(dir.path());
+        fs::write(&path, "{not json").unwrap();
+        fs::write(credential_path(dir.path()), "s3cret").unwrap();
+        let loaded = super::SettingsStore::load(path).unwrap();
+        assert_eq!(loaded.proxy_password.as_deref(), Some("s3cret"));
+    }
+
+    #[test]
+    fn keeps_the_stored_password_when_the_settings_carry_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = settings_path(dir.path());
+        let store = super::SettingsStore::new(path.clone());
+        let stored = LaunchSettings {
+            proxy_password: Some("s3cret".into()),
+            ..LaunchSettings::default()
+        };
+        store.save(&stored).unwrap();
+        // A settings object that was never read back does not know the
+        // password, so saving it must not destroy the stored one.
+        store.save(&LaunchSettings::default()).unwrap();
+        assert_eq!(
+            fs::read_to_string(credential_path(dir.path())).unwrap(),
+            "s3cret"
+        );
+        let loaded = super::SettingsStore::load(path).unwrap();
+        assert_eq!(loaded.proxy_password.as_deref(), Some("s3cret"));
+    }
+
+    #[test]
+    fn clears_the_stored_password_when_the_settings_carry_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = settings_path(dir.path());
+        let store = super::SettingsStore::new(path.clone());
+        let stored = LaunchSettings {
+            proxy_password: Some("s3cret".into()),
+            ..LaunchSettings::default()
+        };
+        store.save(&stored).unwrap();
+        let cleared = LaunchSettings {
+            proxy_password: Some(String::new()),
+            ..LaunchSettings::default()
+        };
+        store.save(&cleared).unwrap();
+        assert!(
+            !credential_path(dir.path()).exists(),
+            "the cleared password must be gone"
+        );
         let loaded = super::SettingsStore::load(path).unwrap();
         assert_eq!(loaded.proxy_password, None);
     }
@@ -1255,11 +1454,37 @@ mod tests {
     }
 
     #[test]
+    fn falls_back_to_the_default_address_for_a_malformed_host() {
+        let raw = json!({
+            "configurationVersion": 5,
+            "presetProxyHost": "a:b",
+            "presetProxyPort": 8083
+        });
+        let migrated = LaunchSettings::migrate(raw);
+        assert_eq!(migrated.preset_proxy_host, "a:b");
+        assert_eq!(migrated.preset_proxy_server, "http://127.0.0.1:8083");
+    }
+
+    #[test]
+    fn builds_the_address_of_an_ipv6_host() {
+        let raw = json!({
+            "configurationVersion": 5,
+            "presetProxyHost": "::1",
+            "presetProxyPort": 8080
+        });
+        let migrated = LaunchSettings::migrate(raw);
+        assert_eq!(migrated.preset_proxy_host, "::1");
+        assert_eq!(migrated.preset_proxy_server, "http://[::1]:8080");
+    }
+
+    #[test]
     fn backs_up_a_corrupt_file_and_returns_the_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let path = settings_path(dir.path());
         fs::write(&path, "{not json").unwrap();
+        let before = Utc::now().timestamp();
         let loaded = super::SettingsStore::load(path).unwrap();
+        let after = Utc::now().timestamp();
         assert_eq!(loaded, LaunchSettings::default());
         let backups: Vec<String> = fs::read_dir(dir.path())
             .unwrap()
@@ -1268,10 +1493,10 @@ mod tests {
             .filter(|name| name.starts_with("settings.json.corrupt-"))
             .collect();
         assert_eq!(backups.len(), 1, "the corrupt file must be backed up");
-        assert!(backups[0].ends_with('Z'), "unexpected backup name");
+        let stamp = corrupt_backup_timestamp(&backups[0]);
         assert!(
-            backups[0].contains(".corrupt-2026"),
-            "unexpected backup name"
+            stamp >= before && stamp <= after,
+            "the backup must carry the time of the backup: {stamp} is not between {before} and {after}"
         );
     }
 
