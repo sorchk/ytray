@@ -57,3 +57,7 @@ windows/development/FodyWeavers.xsd
 
 # git worktrees (isolated feature workspaces)
 .worktrees/
+
+# Rust build artifacts and local CARGO_HOME
+target/
+.cargo-home/

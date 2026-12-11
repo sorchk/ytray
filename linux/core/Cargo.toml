@@ -6,6 +6,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+# Pin the library name so the crate contract does not depend on the package name.
+[lib]
+name = "ytray_core"
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
@@ -25,7 +29,6 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 ed25519-dalek = { version = "2", features = ["pkcs8"] }
 
 [dev-dependencies]
-axum = "0.8"
 tempfile = "3"
 
 # The dependency set above is fixed by the task brief and is consumed by the
