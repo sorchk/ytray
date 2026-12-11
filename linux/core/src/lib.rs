@@ -5,6 +5,7 @@ pub const PLATFORM: &str = "linux";
 
 pub mod diagnostics;
 pub mod paths;
+pub mod settings;
 
 #[cfg(test)]
 mod tests {
