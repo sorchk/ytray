@@ -1372,3 +1372,36 @@ Expected: 均通过。
 git add linux/README.md CHANGELOG.md docs/superpowers/specs/2026-12-11-linux-desktop-design.md linux/core/tests/mcp_contract.rs
 git commit -m "docs: document the linux desktop app"
 ```
+
+---
+
+## Controller Rulings（pre-flight，2026-12-11）
+
+以下裁决由 pre-flight 冲突扫描产出（全文见 `.superpowers/sdd/2026-12-11-linux-core-app/preflight.md` 的 `## Rulings` 段）。
+**裁决与任务正文冲突时，以裁决为准**；任务正文未被裁决触及的部分仍然有效。
+执行顺序（不是任务的编号顺序）：T1 → T2 → T3 → T4 → T5 → T6 → T7 → T8 → T9 → T10 → T11 → T12 → **T14 → T13** → T15 → T16。
+T14 必须先于 T13：T13 的 `check_update`/`apply_update` 命令依赖 T14 建立的 `linux/core/src/update.rs`（见 R-10）。
+
+| 任务 | 适用裁决 |
+|---|---|
+| T1 | R-01（被 R-37 取代）、R-02（被 R-38 取代）、R-36 |
+| T2 | R-27 |
+| T3 | R-18（`DiagnosticLog::new_with_retention`） |
+| T4 | R-15、R-16、R-17、R-18 |
+| T5 | R-07、R-18、R-36 |
+| T6 | R-26 |
+| T7 | R-21、R-22、R-33 |
+| T8 | R-16、R-19、R-20、R-23、R-26、R-28 |
+| T9 | R-31、R-33 |
+| T10 | R-03、R-04、R-05、R-08、R-33、R-36 |
+| T11 | R-04、R-06、R-07、R-08、R-33、R-36 |
+| T12 | R-08、R-09、R-29、R-30、R-33 |
+| T13 | R-10、R-11、R-12、R-24、R-32、R-37 |
+| T14 | R-10、R-33、R-34 |
+| T15 | R-11、R-13、R-14 |
+| T16 | R-09、R-14、R-25、R-35 |
+
+### 取代裁决
+
+- **R-37（取代 R-01）**：T1 声明 `members = ["core", "src-tauri"]`，并同时创建一个**占位 crate** `linux/src-tauri/Cargo.toml`（package 名 `ytray-app`，仅 `version.workspace`/`edition.workspace`/`license.workspace`，无任何依赖）+ `linux/src-tauri/src/lib.rs`（只含文档注释）。理由：workspace 在每个中间提交都必须可加载（Global Constraint 2），而占位 crate 让 T13 只需就地填充真实 Tauri crate，不必改 `linux/Cargo.toml` 的 members。判错代价：多一个要被 T13 覆盖的占位文件。
+- **R-38（取代 R-02）**：`linux/core/src/lib.rs` 顶部加 `extern crate self as ytray_core;`（RED 步就加），于是简报中的断言 `ytray_core::PLATFORM` 原样可用，RED 步唯一的失败仍是 `error[E0425]: cannot find value PLATFORM in crate ytray_core`。理由：保留简报逐字断言，同时让 RED 步语义正确。判错代价：断言写法与简报不一致。
