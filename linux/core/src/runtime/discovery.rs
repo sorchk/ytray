@@ -885,10 +885,33 @@ mod tests {
         let pid = fs::read_to_string(&pid_file).expect("pid file");
         let pid = pid.trim();
         assert!(!pid.is_empty());
+        // The kill is asynchronous, so the process is not gone the moment the
+        // probe returns: `kill_on_drop` only schedules the SIGKILL and the
+        // signal still has to be delivered and acted upon. Asserting the
+        // process is dead right away therefore races against the kernel and
+        // fails intermittently. Poll for the death instead, with a bounded
+        // deadline so a genuinely surviving browser still fails the test.
         assert!(
-            !process_is_running(pid),
-            "the browser process {pid} was left behind"
+            wait_for_process_to_exit(pid, Duration::from_secs(2)).await,
+            "the browser process {pid} was still running after 2s"
         );
+    }
+
+    /// Wait until the process is gone, but no longer than `timeout`.
+    ///
+    /// Returns `true` once the process is no longer running, `false` if it is
+    /// still running when the timeout expires.
+    async fn wait_for_process_to_exit(pid: &str, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if !process_is_running(pid) {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[test]
