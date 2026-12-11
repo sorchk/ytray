@@ -24,6 +24,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 /// How long a browser may take to answer `--version` before it is killed.
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -34,7 +36,7 @@ const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const UNKNOWN_VERSION: &str = "unknown";
 
 /// The browser engines YTray is able to drive.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BrowserKind {
     /// Google Chrome.
     Chrome,
@@ -62,7 +64,7 @@ impl BrowserKind {
 }
 
 /// Where a runtime came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RuntimeSource {
     /// A browser installed on the host.
     System,
@@ -73,7 +75,7 @@ pub enum RuntimeSource {
 }
 
 /// A browser executable that YTray can launch.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserRuntime {
     /// Stable identity of the runtime (a UUID v4).
     pub id: String,
@@ -244,7 +246,7 @@ pub async fn discover_runtimes(runtimes_dir: &Path) -> Vec<BrowserRuntime> {
         // The executable is copied into the future so that the returned
         // future does not borrow the candidate path.
         let executable = executable.to_path_buf();
-        async move { probe_browser_version(&executable).await }
+        async move { probe_browser_version(&executable, VERSION_PROBE_TIMEOUT).await }
     })
     .await
 }
@@ -400,6 +402,9 @@ fn real_path_key(path: &Path) -> PathBuf {
 /// The path is not canonicalised: the managed directory does not have to
 /// exist yet, and canonicalising would also resolve symlinks, which is not
 /// wanted for the managed directory comparison.
+///
+/// A `..` that cannot be resolved is kept: on a relative path `../x` stays
+/// `../x` instead of collapsing to `x`.
 fn normalize_lexically(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
@@ -407,9 +412,16 @@ fn normalize_lexically(path: &Path) -> PathBuf {
             Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
             Component::RootDir => normalized.push(Component::RootDir.as_os_str()),
             Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
+            Component::ParentDir => match normalized.components().next_back() {
+                // `a/..` is `a` without its last component.
+                Some(Component::Normal(_)) => {
+                    normalized.pop();
+                }
+                // `/..` is `/`.
+                Some(Component::RootDir) => {}
+                // Nothing to resolve against: keep the component.
+                _ => normalized.push(Component::ParentDir.as_os_str()),
+            },
             Component::Normal(part) => normalized.push(part),
         }
     }
@@ -440,10 +452,15 @@ fn architecture_label(target: &str) -> &'static str {
 
 /// Ask the browser for its version.
 ///
-/// The browser is killed when it does not answer within
-/// [`VERSION_PROBE_TIMEOUT`]; `None` is returned for a browser that fails to
-/// start, that times out or that prints no parsable version.
-async fn probe_browser_version(executable: &Path) -> Option<String> {
+/// The browser is killed when it does not answer within `timeout`; `None` is
+/// returned for a browser that fails to start, that times out or that prints
+/// no parsable version.
+///
+/// The macOS implementation pipes stdout and stderr into a single pipe, so a
+/// wrapper that prints the version to stderr still yields a version there.
+/// The same behaviour is reproduced here: stdout is parsed first, stderr is
+/// the fallback.
+async fn probe_browser_version(executable: &Path, timeout: Duration) -> Option<String> {
     let child = tokio::process::Command::new(executable)
         .arg("--version")
         .stdin(Stdio::null())
@@ -453,11 +470,14 @@ async fn probe_browser_version(executable: &Path) -> Option<String> {
         .kill_on_drop(true)
         .spawn()
         .ok()?;
-    let output = tokio::time::timeout(VERSION_PROBE_TIMEOUT, child.wait_with_output())
+    let output = tokio::time::timeout(timeout, child.wait_with_output())
         .await
         .ok()?;
     let output = output.ok()?;
-    parse_browser_version(&String::from_utf8_lossy(&output.stdout))
+    if let Some(version) = parse_browser_version(&String::from_utf8_lossy(&output.stdout)) {
+        return Some(version);
+    }
+    parse_browser_version(&String::from_utf8_lossy(&output.stderr))
 }
 
 #[cfg(test)]
@@ -804,11 +824,125 @@ mod tests {
         assert_eq!(runtime.kind, BrowserKind::Chrome);
     }
 
+    #[test]
+    fn normalisation_keeps_unresolved_parent_components() {
+        assert_eq!(
+            normalize_lexically(Path::new("../x")),
+            PathBuf::from("../x")
+        );
+        assert_eq!(
+            normalize_lexically(Path::new("a/../../b")),
+            PathBuf::from("../b")
+        );
+        assert_eq!(normalize_lexically(Path::new("..")), PathBuf::from(".."));
+    }
+
+    #[test]
+    fn normalisation_of_absolute_paths_is_unchanged() {
+        assert_eq!(
+            normalize_lexically(Path::new("/a/b/../c")),
+            PathBuf::from("/a/c")
+        );
+        assert_eq!(normalize_lexically(Path::new("/")), PathBuf::from("/"));
+        assert_eq!(normalize_lexically(Path::new("/..")), PathBuf::from("/"));
+        assert_eq!(
+            normalize_lexically(Path::new("/a/./b")),
+            PathBuf::from("/a/b")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_probe_reads_the_version_from_stderr_as_well() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let executable = dir.path().join("chrome");
+        write_script(&executable, "echo 'Google Chrome 126.0.6478.127' >&2\n");
+
+        let version = probe_browser_version(&executable, Duration::from_secs(5)).await;
+
+        assert_eq!(version.as_deref(), Some("126.0.6478.127"));
+    }
+
+    #[tokio::test]
+    async fn the_probe_kills_a_browser_that_does_not_answer() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pid_file = dir.path().join("pid");
+        let executable = dir.path().join("chrome");
+        // The stand-in records its pid and then blocks forever. `exec` keeps
+        // the pid, so the recorded pid is the process the probe kills.
+        write_script(
+            &executable,
+            &format!("echo $$ > {}\nexec sleep 30\n", pid_file.display()),
+        );
+
+        let started = std::time::Instant::now();
+        let version = probe_browser_version(&executable, Duration::from_millis(100)).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(version, None);
+        // The timeout must fire quickly, not after the full five seconds.
+        assert!(elapsed < Duration::from_secs(2), "elapsed: {elapsed:?}");
+        // The browser must not survive the timeout.
+        let pid = fs::read_to_string(&pid_file).expect("pid file");
+        let pid = pid.trim();
+        assert!(!pid.is_empty());
+        assert!(
+            !process_is_running(pid),
+            "the browser process {pid} was left behind"
+        );
+    }
+
+    #[test]
+    fn a_runtime_can_be_serialised_for_the_tauri_boundary() {
+        let runtime = BrowserRuntime {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "Google Chrome".to_string(),
+            version: "126.0.6478.127".to_string(),
+            architecture: "x64".to_string(),
+            executable_path: PathBuf::from("/usr/bin/google-chrome"),
+            source: RuntimeSource::System,
+            kind: BrowserKind::Chrome,
+        };
+
+        let json = serde_json::to_string(&runtime).expect("serialise");
+        assert!(json.contains("\"source\":\"System\""));
+        assert!(json.contains("\"kind\":\"Chrome\""));
+        let restored: BrowserRuntime = serde_json::from_str(&json).expect("deserialise");
+        assert_eq!(restored, runtime);
+    }
+
     /// Write a small executable stand-in for a browser.
     fn write_executable(path: &Path) {
-        fs::write(path, "#!/bin/sh\nexit 0\n").expect("write file");
+        write_script(path, "exit 0\n");
+    }
+
+    /// Write an executable shell stand-in for a browser.
+    fn write_script(path: &Path, body: &str) {
+        fs::write(path, format!("#!/bin/sh\n{body}")).expect("write file");
         let mut permissions = fs::metadata(path).expect("stat file").permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(path, permissions).expect("set permissions");
+    }
+
+    /// Whether the process still runs.
+    ///
+    /// A process that was killed but not reaped yet is a zombie: it is dead,
+    /// it only waits for its parent to collect it.
+    fn process_is_running(pid: &str) -> bool {
+        let stat = Path::new("/proc").join(pid).join("stat");
+        let text = match fs::read_to_string(&stat) {
+            Ok(text) => text,
+            // The process is gone.
+            Err(_) => return false,
+        };
+        // The state follows the command name, which is wrapped in brackets.
+        let state = match text.rfind(')') {
+            Some(index) => text[index + 1..]
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_string(),
+            None => String::new(),
+        };
+        state != "Z"
     }
 }
