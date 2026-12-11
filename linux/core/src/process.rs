@@ -41,6 +41,12 @@ pub struct BrowserProcess {
 /// deliver the signal at all: the wait must never hang forever.
 const KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How often a browser is started again while its binary is busy.
+pub const SPAWN_RETRIES: usize = 10;
+
+/// The longest wait between two attempts to start a busy browser.
+pub const SPAWN_RETRY_DELAY: Duration = Duration::from_millis(50);
+
 /// The diagnostic log of the process handling.
 ///
 /// The macOS `DiagnosticLog` is a global singleton, and the pinned signature
@@ -102,6 +108,55 @@ pub async fn allocate_debug_port(start: u16, limit: u16) -> Result<u16> {
     bail!("没有可用的调试端口：{start}..{limit}")
 }
 
+/// Start a child process, retrying while the binary is busy.
+///
+/// `execve()` refuses to execute a file that is still open for writing
+/// somewhere else and reports `ETXTBSY`. A browser binary is rewritten
+/// while it is started — the installer replaces a managed runtime in place —
+/// and a process that is started at the same moment inherits the descriptor
+/// of the writer and keeps the file busy until that process has exec'd. The
+/// condition is transient, so the start is repeated while the binary is
+/// busy.
+///
+/// Only `ETXTBSY` is retried; every other error is handed to the caller
+/// right away. The command is reused for every attempt, and the error of
+/// the last attempt is handed to the caller when no attempt succeeds.
+///
+/// # Errors
+///
+/// The error of the last attempt, when every attempt failed.
+pub async fn spawn_with_retry(command: &mut Command) -> std::io::Result<Child> {
+    spawn_with_retry_limited(command, SPAWN_RETRIES).await
+}
+
+/// Start a child process, retrying at most `retries` times.
+///
+/// The variant exists for the tests, which lower the number of attempts to
+/// prove that the retries are what makes the start succeed. A number of
+/// `0` means: a single attempt, without any repetition.
+///
+/// # Errors
+///
+/// The error of the last attempt, when every attempt failed.
+pub async fn spawn_with_retry_limited(
+    command: &mut Command,
+    retries: usize,
+) -> std::io::Result<Child> {
+    let mut delay = Duration::from_millis(1);
+    for _ in 0..retries {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(SPAWN_RETRY_DELAY);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    // The last attempt reports the error to the caller.
+    command.spawn()
+}
+
 /// Start a browser instance.
 ///
 /// The executable of the plan must exist and must be executable, the
@@ -128,15 +183,9 @@ pub async fn allocate_debug_port(start: u16, limit: u16) -> Result<u16> {
 pub async fn spawn_browser(plan: &LaunchPlan) -> Result<BrowserProcess> {
     ensure_executable(&plan.executable).await?;
 
-    let mut command = Command::new(&plan.executable);
-    command
-        .args(&plan.args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+    let mut command = browser_command(plan);
 
-    let child = match command.spawn() {
+    let child = match spawn_with_retry(&mut command).await {
         Ok(child) => child,
         Err(error) => {
             diagnostic_log().error(
@@ -172,6 +221,21 @@ pub async fn spawn_browser(plan: &LaunchPlan) -> Result<BrowserProcess> {
     );
 
     Ok(BrowserProcess { pid, child })
+}
+
+/// The command that starts the browser of a plan.
+///
+/// The browser is killed when it is dropped, and its three standard streams
+/// are sent to `/dev/null`.
+fn browser_command(plan: &LaunchPlan) -> Command {
+    let mut command = Command::new(&plan.executable);
+    command
+        .args(&plan.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    command
 }
 
 /// Stop a browser instance.
@@ -601,6 +665,85 @@ mod tests {
             "the wait path must return before the upper bound: {:?}",
             started.elapsed()
         );
+    }
+
+    /// A binary that somebody else holds open for writing cannot be
+    /// executed; the shared helper waits for the writer instead of giving up.
+    #[tokio::test]
+    async fn the_launch_waits_for_a_browser_that_is_still_being_written() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let executable = dir.path().join("browser");
+        // The stand-in blocks until it is signalled.
+        write_script(&executable, "exec sleep 30\n");
+
+        // The writer holds the browser open for writing until the release
+        // file exists. The marker tells the test that the file is open.
+        let marker = dir.path().join("writer-is-ready");
+        let release = dir.path().join("writer-may-close");
+        let mut writer = start_writer(&executable, &marker, &release);
+        for _ in 0..200 {
+            if marker.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(marker.exists(), "the writer did not open the browser");
+
+        let plan = launch_plan(executable);
+
+        // Without a single attempt to repeat, the start fails right away.
+        let mut command = super::browser_command(&plan);
+        let error = spawn_with_retry_limited(&mut command, 0)
+            .await
+            .expect_err("the browser is busy");
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::ExecutableFileBusy,
+            "the error must be the busy browser: {error}"
+        );
+        assert!(
+            error.to_string().contains("Text file busy"),
+            "the error must name the busy browser: {error}"
+        );
+
+        // With the retries of the shared helper the launch waits for the
+        // writer: the browser starts as soon as the writer lets go.
+        let task_plan = plan.clone();
+        let launch = tokio::spawn(async move { spawn_browser(&task_plan).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The writer may close the browser now.
+        fs::write(&release, "").expect("release the writer");
+        let mut process = launch
+            .await
+            .expect("the launch task")
+            .expect("the browser must start");
+        let _ = writer.wait();
+
+        assert!(process.pid > 0, "pid: {}", process.pid);
+        assert!(
+            crate::process::testutil::process_is_running(&process.pid.to_string()),
+            "the browser must run"
+        );
+        stop_browser(&mut process, Duration::from_secs(2))
+            .await
+            .expect("stop");
+    }
+
+    /// A writer that holds a file open for writing.
+    ///
+    /// The file is opened for appending, so its content survives. The writer
+    /// holds the file open until the release file exists; the marker tells
+    /// the test that the file is open.
+    fn start_writer(path: &Path, marker: &Path, release: &Path) -> std::process::Child {
+        std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exec 3>>\"$1\"; : > \"$2\"; while [ ! -e \"$3\" ]; do sleep 0.01; done")
+            .arg("writer")
+            .arg(path)
+            .arg(marker)
+            .arg(release)
+            .spawn()
+            .expect("writer")
     }
 
     /// The test build must not write the diagnostic log into the home of the

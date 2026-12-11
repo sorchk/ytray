@@ -450,12 +450,6 @@ fn architecture_label(target: &str) -> &'static str {
     }
 }
 
-/// How often the browser is started again while its binary is busy.
-const SPAWN_RETRIES: usize = 10;
-
-/// The longest wait between two attempts to start a busy browser.
-const SPAWN_RETRY_DELAY: Duration = Duration::from_millis(50);
-
 /// Ask the browser for its version.
 ///
 /// The browser is killed when it does not answer within `timeout`; `None` is
@@ -468,6 +462,25 @@ const SPAWN_RETRY_DELAY: Duration = Duration::from_millis(50);
 /// the fallback.
 async fn probe_browser_version(executable: &Path, timeout: Duration) -> Option<String> {
     let child = spawn_browser(executable).await.ok()?;
+    read_browser_version(child, timeout).await
+}
+
+/// Ask the browser for its version, with a bounded number of attempts.
+///
+/// The variant exists for the tests, which lower the number of attempts to
+/// prove that the retries of the shared helper are what makes the probe work.
+#[cfg(test)]
+async fn probe_browser_version_with_retries(
+    executable: &Path,
+    timeout: Duration,
+    retries: usize,
+) -> Option<String> {
+    let child = spawn_browser_with_retries(executable, retries).await.ok()?;
+    read_browser_version(child, timeout).await
+}
+
+/// Read the version out of the output of a browser.
+async fn read_browser_version(child: tokio::process::Child, timeout: Duration) -> Option<String> {
     let output = tokio::time::timeout(timeout, child.wait_with_output())
         .await
         .ok()?
@@ -485,22 +498,22 @@ async fn probe_browser_version(executable: &Path, timeout: Duration) -> Option<S
 /// probed — the installer replaces a managed runtime in place — and a process
 /// that is started at the same moment inherits the descriptor of the writer
 /// and keeps the file busy until that process has exec'd. The condition is
-/// transient, so the start is repeated while the binary is busy; after
-/// [`SPAWN_RETRIES`] attempts the error is handed to the caller.
+/// transient, so the shared helper of [`crate::process`] repeats the start
+/// while the binary is busy.
 async fn spawn_browser(executable: &Path) -> std::io::Result<tokio::process::Child> {
-    let mut delay = Duration::from_millis(1);
-    for _ in 0..SPAWN_RETRIES {
-        match browser_command(executable).spawn() {
-            Ok(child) => return Ok(child),
-            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(SPAWN_RETRY_DELAY);
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    // The last attempt reports the error to the caller.
-    browser_command(executable).spawn()
+    crate::process::spawn_with_retry(&mut browser_command(executable)).await
+}
+
+/// Start the browser for the version probe, with a bounded number of attempts.
+///
+/// The variant exists for the tests, which lower the number of attempts to
+/// prove that the retries are what makes the probe work.
+#[cfg(test)]
+async fn spawn_browser_with_retries(
+    executable: &Path,
+    retries: usize,
+) -> std::io::Result<tokio::process::Child> {
+    crate::process::spawn_with_retry_limited(&mut browser_command(executable), retries).await
 }
 
 /// The command that asks a browser for its version.
@@ -900,6 +913,13 @@ mod tests {
 
     /// A binary that somebody else still holds open for writing cannot be
     /// executed; the probe waits for the writer instead of giving up.
+    ///
+    /// The number of attempts the probe gets comes from
+    /// `test_spawn_retries()`. With the environment variable
+    /// `YTRAY_TEST_SPAWN_RETRIES=0` the probe does not retry at all and the
+    /// assertion below fails verbatim with
+    /// `left: None / right: Some("126.0.6478.127")` — that is the evidence
+    /// that the retries of the shared helper are what makes the probe work.
     #[tokio::test]
     async fn the_probe_waits_for_a_browser_that_is_still_being_written() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -926,10 +946,77 @@ mod tests {
         }
         assert!(marker.exists(), "the writer did not open the browser");
 
-        let version = probe_browser_version(&executable, Duration::from_secs(5)).await;
+        let version = probe_browser_version_with_retries(
+            &executable,
+            Duration::from_secs(5),
+            test_spawn_retries(),
+        )
+        .await;
         let _ = writer.wait();
 
         assert_eq!(version.as_deref(), Some("126.0.6478.127"));
+    }
+
+    /// A binary that somebody else keeps open for writing cannot be
+    /// executed; without the retries of the shared helper the probe gives up.
+    #[tokio::test]
+    async fn the_probe_gives_up_when_the_browser_stays_busy() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let executable = dir.path().join("chrome");
+        write_script(&executable, "echo 'Google Chrome 126.0.6478.127' >&2\n");
+
+        // The writer holds the file open until the release file exists, so
+        // the browser is busy for the whole probe.
+        let marker = dir.path().join("writer-is-ready");
+        let release = dir.path().join("writer-may-close");
+        let mut writer = start_writer(&executable, &marker, &release);
+        for _ in 0..200 {
+            if marker.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(marker.exists(), "the writer did not open the browser");
+
+        // Without a single attempt to repeat, the start fails right away.
+        let version =
+            probe_browser_version_with_retries(&executable, Duration::from_secs(5), 0).await;
+
+        // The writer may close the file now.
+        fs::write(&release, "").expect("release the writer");
+        let _ = writer.wait();
+
+        assert_eq!(version, None, "the probe must not find a version");
+    }
+
+    /// A writer that holds a file open for writing.
+    ///
+    /// The file is opened for appending, so its content survives. The writer
+    /// holds the file open until the release file exists; the marker tells
+    /// the test that the file is open.
+    fn start_writer(path: &Path, marker: &Path, release: &Path) -> std::process::Child {
+        std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exec 3>>\"$1\"; : > \"$2\"; while [ ! -e \"$3\" ]; do sleep 0.01; done")
+            .arg("writer")
+            .arg(path)
+            .arg(marker)
+            .arg(release)
+            .spawn()
+            .expect("writer")
+    }
+
+    /// The number of attempts the probe of the tests gets.
+    ///
+    /// The environment variable `YTRAY_TEST_SPAWN_RETRIES` lowers the number:
+    /// `0` reproduces the state before the shared helper was used, and the
+    /// test of the probe then fails with
+    /// `left: None / right: Some("126.0.6478.127")`.
+    fn test_spawn_retries() -> usize {
+        std::env::var("YTRAY_TEST_SPAWN_RETRIES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(crate::process::SPAWN_RETRIES)
     }
 
     #[tokio::test]
@@ -944,8 +1031,24 @@ mod tests {
             &format!("echo $$ > {}\nexec sleep 30\n", pid_file.display()),
         );
 
+        // The browser is started first and its output is read afterwards, so
+        // the stand-in gets as much time as it needs to write its pid file:
+        // a starved machine must not turn a healthy browser into a missing
+        // pid file. Only the read of the output is bound by the timeout.
+        let child = spawn_browser_with_retries(&executable, crate::process::SPAWN_RETRIES)
+            .await
+            .expect("the browser must start");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !pid_file.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the browser did not write its pid file"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
         let started = std::time::Instant::now();
-        let version = probe_browser_version(&executable, Duration::from_millis(100)).await;
+        let version = read_browser_version(child, Duration::from_millis(100)).await;
         let elapsed = started.elapsed();
 
         assert_eq!(version, None);
