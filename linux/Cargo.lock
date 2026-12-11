@@ -1965,6 +1965,7 @@ dependencies = [
  "ed25519-dalek",
  "futures-util",
  "hex",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",

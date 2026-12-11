@@ -27,6 +27,10 @@ tokio-tungstenite = "0.24"
 futures-util = "0.3"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 ed25519-dalek = { version = "2", features = ["pkcs8"] }
+# The signals of the browser processes. The crate is already in the lock file
+# as a transitive dependency of tokio, so the direct dependency does not add
+# a new package to the tree.
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
