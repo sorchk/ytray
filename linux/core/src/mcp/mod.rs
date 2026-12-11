@@ -7,6 +7,8 @@
 use base64::Engine;
 use serde_json::{json, Map, Value};
 
+pub mod instance_server;
+
 /// TCP port of the local MCP instance endpoint.
 pub const PORT: u16 = 19_222;
 /// Fully qualified endpoint URL of the local MCP instance endpoint.
