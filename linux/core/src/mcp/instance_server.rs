@@ -314,9 +314,7 @@ impl InstanceServer {
             .iter()
             .map(|runtime| {
                 let is_default = match default_runtime_id {
-                    Some(default) => Uuid::parse_str(&runtime.id)
-                        .map(|parsed| parsed == default)
-                        .unwrap_or(false),
+                    Some(default) => runtime.id.eq_ignore_ascii_case(&default.to_string()),
                     None => false,
                 };
                 Self::runtime_json(runtime, is_default)
@@ -1639,6 +1637,44 @@ mod tests {
         std::fs::create_dir_all(&paths.config_dir).expect("the config directory");
         std::fs::create_dir_all(&paths.data_dir).expect("the data directory");
         let runtime = sample_runtime();
+        let settings = LaunchSettings {
+            default_runtime_id: Uuid::parse_str(&runtime.id).ok(),
+            ..LaunchSettings::default()
+        };
+        SettingsStore::new(&paths.settings_file)
+            .save(&settings)
+            .expect("the settings file");
+        let store = Arc::new(InstanceStore::load(&paths.instances_file).expect("a store"));
+        let log = Arc::new(DiagnosticLog::new(paths.logs_dir.clone()));
+        let manager = InstanceManager::with_dependencies(
+            paths.clone(),
+            store,
+            SettingsStore::new(&paths.settings_file),
+            log,
+            Arc::new(FakeLauncher),
+            Arc::new(FixedRuntimes(vec![runtime.clone()])),
+            Arc::new(|_: &BrowserInstance| Ok(())),
+        );
+        let server = Arc::new(InstanceServer::new(
+            manager,
+            SettingsStore::new(&paths.settings_file),
+            "1.2.3",
+        ));
+        let envelope = http_tool(&server, "list_browser_runtimes", json!({})).await;
+        assert_eq!(
+            envelope["structuredContent"]["runtimes"][0]["default"],
+            json!(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_default_runtime_is_found_whatever_the_case_of_its_id() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let paths = AppPaths::resolve(None, None, dir.path());
+        std::fs::create_dir_all(&paths.config_dir).expect("the config directory");
+        std::fs::create_dir_all(&paths.data_dir).expect("the data directory");
+        let mut runtime = sample_runtime();
+        runtime.id = runtime.id.to_uppercase();
         let settings = LaunchSettings {
             default_runtime_id: Uuid::parse_str(&runtime.id).ok(),
             ..LaunchSettings::default()
