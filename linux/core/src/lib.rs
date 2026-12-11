@@ -3,6 +3,8 @@ extern crate self as ytray_core;
 /// The platform this build of YTray targets.
 pub const PLATFORM: &str = "linux";
 
+pub mod paths;
+
 #[cfg(test)]
 mod tests {
     #[test]
