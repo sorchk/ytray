@@ -9,6 +9,7 @@ pub mod fsutil;
 pub mod identity;
 pub mod instances;
 pub mod launcher;
+pub mod manager;
 pub mod paths;
 pub mod process;
 pub mod runtime;
