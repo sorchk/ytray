@@ -27,9 +27,8 @@
 //!   directory and renamed over the old one, so a crash cannot leave a half
 //!   written settings file behind.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -39,6 +38,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use self::json_format::parse_timestamp;
+use crate::fsutil;
 
 /// The version of the configuration format.
 ///
@@ -69,15 +69,11 @@ const DEFAULT_HOME_URL: &str = "chrome://newtab";
 /// The default debugging port (macOS `debugPort`).
 const DEFAULT_DEBUG_PORT: u16 = 9222;
 
-/// Mode of the settings file and of the credential file: readable and
-/// writable by the owner only.
+/// The name of the settings file.
 ///
-/// The settings file holds the preset proxy password and the preset user
-/// names, the credential file holds the live proxy password.
-const PRIVATE_FILE_MODE: u32 = 0o600;
-
-/// Mode of a directory the store creates for the settings file.
-const PRIVATE_DIR_MODE: u32 = 0o700;
+/// It is the name of the file when the path of the store carries no name of
+/// its own, and the name the temporary file of a write is derived from.
+const SETTINGS_FILE_NAME: &str = "settings.json";
 
 /// Suffix of the credential file that holds the live proxy password.
 const CREDENTIAL_FILE_SUFFIX: &str = ".credentials";
@@ -925,43 +921,21 @@ fn credential_path_for(settings_path: &Path) -> PathBuf {
 
 /// The name of a file, with a fallback for a path without a name.
 fn file_name_of(path: &Path) -> String {
-    path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "settings.json".to_string())
+    fsutil::file_name_of(path, SETTINGS_FILE_NAME)
 }
 
 /// Write a file with owner only permissions, atomically.
 ///
 /// The content goes to a temporary file in the same directory that is
 /// renamed over the target, so a crash cannot leave a half written file
-/// behind.
+/// behind. The machinery lives in [`crate::fsutil`], so the settings file
+/// and the instance file are written the same way.
 fn write_private_atomic(path: &Path, contents: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            create_private_dir(parent).map_err(|source| SettingsError::Write {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        }
-    }
-    let (temporary, mut file) =
-        create_temporary_file(path).map_err(|source| SettingsError::Write {
+    fsutil::write_private_atomic(path, contents, SETTINGS_FILE_NAME).map_err(|source| {
+        SettingsError::Write {
             path: path.to_path_buf(),
             source,
-        })?;
-    let temporary_path = temporary.clone();
-    let written = (|| -> io::Result<()> {
-        file.write_all(contents)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary_path, path)
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    written.map_err(|source| SettingsError::Write {
-        path: path.to_path_buf(),
-        source,
+        }
     })
 }
 
@@ -992,85 +966,6 @@ fn remove_credential(path: &Path) -> Result<()> {
             source,
         }),
     }
-}
-
-/// The number of names that are tried for a temporary file.
-const TEMPORARY_FILE_ATTEMPTS: u32 = 32;
-
-/// Create the temporary file a private file is written to.
-///
-/// The file is created, never opened: an existing file is never truncated,
-/// so a file that holds a secret cannot be clobbered by a process that
-/// picked the same name. A name that is taken is skipped.
-fn create_temporary_file(path: &Path) -> io::Result<(PathBuf, File)> {
-    for counter in 0..TEMPORARY_FILE_ATTEMPTS {
-        let candidate = temporary_path_for(path, counter);
-        match create_private_file(&candidate) {
-            Ok(file) => return Ok((candidate, file)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        format!("no free temporary file name for {}", path.display()),
-    ))
-}
-
-/// The path of the temporary file a settings file is written to.
-///
-/// The name carries the process id and the time, so two processes rarely
-/// pick the same name. `counter` separates the names of one process.
-fn temporary_path_for(path: &Path, counter: u32) -> PathBuf {
-    let name = file_name_of(path);
-    let stamp = Utc::now().timestamp_nanos_opt().unwrap_or_default();
-    path.with_file_name(format!(
-        "{name}.tmp-{}-{stamp}-{counter}",
-        std::process::id()
-    ))
-}
-
-/// Create a directory with owner only permissions.
-fn create_private_dir(path: &Path) -> io::Result<()> {
-    if path.is_dir() {
-        return Ok(());
-    }
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    builder.mode(PRIVATE_DIR_MODE);
-    builder.create(path)?;
-    restrict_permissions(path, PRIVATE_DIR_MODE)
-}
-
-/// Create a file with owner only permissions.
-///
-/// The file is created, never opened: an existing file is never truncated.
-fn create_private_file(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    options.mode(PRIVATE_FILE_MODE);
-    let file = options.open(path)?;
-    // The mode only applies to a file that this call creates and it is
-    // filtered through the process umask, so the mode of the file is set
-    // explicitly as well: an existing file must never keep a wider mode.
-    if let Err(error) = restrict_permissions(path, PRIVATE_FILE_MODE) {
-        drop(file);
-        let _ = fs::remove_file(path);
-        return Err(error);
-    }
-    Ok(file)
-}
-
-/// Restrict `path` to `mode`.
-///
-/// The error of the change is reported: a file that cannot be made
-/// private is not used, neither for the settings nor for the credential.
-fn restrict_permissions(path: &Path, mode: u32) -> io::Result<()> {
-    let metadata = fs::metadata(path)?;
-    if metadata.permissions().mode() & 0o777 != mode {
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -20,7 +20,13 @@
 //!   names the profiles and the pages of the user.
 //! * Every change is written through: [`InstanceStore::upsert`],
 //!   [`InstanceStore::set_status`] and [`InstanceStore::remove`] change the
-//!   store and the file in one step.
+//!   store and the file in one step. The file holds the state of the store
+//!   at the moment of the write, so it is never older than the store, and
+//!   two writes never interleave. Between a change and the write that
+//!   follows it the file is briefly the older of the two; once the write
+//!   is done the two hold the same instances.
+//! * The consolidation of the history can drop the record that was just
+//!   handed in, see [`InstanceStore::upsert`].
 //! * A file that cannot be parsed is moved out of the way as
 //!   `instances.json.corrupt-<timestamp>`, the diagnostic log is told about
 //!   it and the store starts empty. A missing file is not an error.
@@ -29,9 +35,8 @@
 //!   running, only the newest one of every identity badge is kept.
 
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -40,21 +45,16 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::diagnostics::DiagnosticLog;
+use crate::fsutil;
 
-/// The mode of the instance file: readable and writable by the owner only.
+/// The name of the instance file.
 ///
-/// The macOS app writes its state with the same mode
-/// (`darwin/Sources/YTray/InstanceStore.swift:1038`).
-const PRIVATE_FILE_MODE: u32 = 0o600;
-
-/// The mode of the directory that holds the instance file.
-const PRIVATE_DIR_MODE: u32 = 0o700;
+/// It is the name of the file when the path of the store carries no name of
+/// its own, and the name the temporary file of a write is derived from.
+const INSTANCES_FILE_NAME: &str = "instances.json";
 
 /// The layout of the timestamp in the name of a backup of a corrupt file.
 const CORRUPT_BACKUP_TIMESTAMP_FORMAT: &str = "%Y%m%dT%H%M%SZ";
-
-/// The number of names that are tried for a temporary file.
-const TEMPORARY_FILE_ATTEMPTS: u32 = 32;
 
 /// The errors of the instance store.
 #[derive(Debug, Error)]
@@ -179,10 +179,15 @@ pub struct BrowserInstance {
     pub identity_badge: String,
     /// The settings the instance was started with.
     ///
-    /// The value is the snapshot of the launch settings, and it must not
-    /// carry credential material: the macOS model does not encode the proxy
-    /// password either, and the Linux launch settings leave it out the same
-    /// way, so a snapshot taken from the settings store never holds it.
+    /// The value is the snapshot of the launch settings. It must not carry
+    /// credential material: the macOS model does not encode the proxy
+    /// password either. The live proxy password of the Linux launch
+    /// settings is never part of a snapshot, because the settings store
+    /// keeps it out of the settings file. The *preset* proxy password is
+    /// part of the settings file, so a snapshot that is taken from the
+    /// settings store can carry it in clear text — the macOS app has the
+    /// same exposure. The caller that builds a snapshot decides what goes
+    /// into it, and it must not put a password into it.
     pub settings_snapshot: serde_json::Value,
     /// The identifiers of the plugins the instance runs.
     #[serde(rename = "pluginIDs")]
@@ -247,11 +252,24 @@ struct InstanceFile<T> {
 /// The store keeps the instances in memory and writes them to the file of
 /// the store. Every change is written through, so the file and the memory
 /// never drift apart silently.
+///
+/// The store is meant to be used by one writer. A write takes the snapshot
+/// of the instances and puts it into the file; the snapshot is taken while
+/// the write lock is held, so the file holds the state of the store at the
+/// moment of the write and two writes never interleave. A change that
+/// happens while a write is running is written by the write that follows
+/// it.
 pub struct InstanceStore {
     /// The path of the instance file.
     path: PathBuf,
     /// The instances of the store, in the order they were added.
     items: Mutex<Vec<BrowserInstance>>,
+    /// The lock of a write.
+    ///
+    /// It keeps two writes from interleaving and holds the snapshot of a
+    /// write, so the file never holds a state that is older than the
+    /// store.
+    write_lock: Mutex<()>,
 }
 
 impl InstanceStore {
@@ -268,6 +286,7 @@ impl InstanceStore {
         Ok(InstanceStore {
             path,
             items: Mutex::new(items),
+            write_lock: Mutex::new(()),
         })
     }
 
@@ -296,6 +315,12 @@ impl InstanceStore {
     ///
     /// A replaced instance keeps its place in the list, a new instance is
     /// appended. The change is written to the file before the call returns.
+    ///
+    /// The consolidation of the history runs after the insert, so the
+    /// record that is handed in can be dropped again: when it is not
+    /// running, when it carries an identity badge and when the store holds
+    /// a newer instance of the same badge. This is the behaviour of the
+    /// macOS app, whose `upsert` consolidates the history as well.
     pub fn upsert(&self, instance: BrowserInstance) -> Result<()> {
         {
             let mut items = self.lock();
@@ -344,7 +369,18 @@ impl InstanceStore {
     ///
     /// The history is consolidated before the file is written, so the file
     /// never holds an instance that the history has dropped.
+    ///
+    /// The write holds the write lock while it takes the snapshot of the
+    /// instances, so the file holds the state of the store at the moment of
+    /// the write and two writes never interleave. The file is therefore
+    /// never older than the store, and once the write is done the two hold
+    /// the same instances. A change that happens while the write is running
+    /// is written by the write that follows it.
     pub fn save(&self) -> Result<()> {
+        let _write = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let contents = {
             let mut items = self.lock();
             consolidate_history(&mut items);
@@ -433,8 +469,19 @@ fn read_instances(path: &Path) -> Result<Vec<BrowserInstance>> {
             // The file cannot be parsed: keep it as a backup, tell the
             // diagnostic log about it and start empty instead of losing
             // the instances for good.
+            //
+            // The log holds the kind of the failure, not the raw error: a
+            // parse error quotes the value that broke it and that value
+            // may hold a secret. The path is kept, it names no secret.
             let log = DiagnosticLog::new(log_root_for(path));
-            log.error("instances.corrupt", format!("{}: {error}", path.display()));
+            log.error(
+                "instances.corrupt",
+                format!(
+                    "{}: the file cannot be parsed ({:?})",
+                    path.display(),
+                    error.classify()
+                ),
+            );
             backup_corrupt_file(path)?;
             Ok(Vec::new())
         }
@@ -443,8 +490,11 @@ fn read_instances(path: &Path) -> Result<Vec<BrowserInstance>> {
 
 /// The root of the diagnostic log of an instance file.
 ///
-/// The log lives in the `logs` directory next to the instance file — the
-/// place `AppPaths::logs_dir` names.
+/// The log lives in the `logs` directory next to the instance file. That is
+/// the place `AppPaths::logs_dir` names, because both the instance file and
+/// the log directory are children of the data directory of the frozen
+/// layout — the two agree only because of that layout, which the test
+/// `the_log_root_is_the_log_directory_of_the_layout` pins down.
 fn log_root_for(path: &Path) -> PathBuf {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join("logs"),
@@ -483,116 +533,22 @@ fn corrupt_backup_path(path: &Path) -> PathBuf {
 
 /// The name of the file of a path.
 fn file_name_of(path: &Path) -> String {
-    path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "instances.json".to_string())
+    fsutil::file_name_of(path, INSTANCES_FILE_NAME)
 }
 
 /// Write a file with owner only permissions, atomically.
 ///
 /// The content goes to a temporary file in the same directory that is
 /// renamed over the target, so a crash cannot leave a half written file
-/// behind.
+/// behind. The machinery lives in [`crate::fsutil`], so the settings file
+/// and the instance file are written the same way.
 fn write_private_atomic(path: &Path, contents: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            create_private_dir(parent).map_err(|source| InstanceError::Write {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        }
-    }
-    let (temporary, mut file) =
-        create_temporary_file(path).map_err(|source| InstanceError::Write {
+    fsutil::write_private_atomic(path, contents, INSTANCES_FILE_NAME).map_err(|source| {
+        InstanceError::Write {
             path: path.to_path_buf(),
             source,
-        })?;
-    let temporary_path = temporary.clone();
-    let written = (|| -> io::Result<()> {
-        file.write_all(contents)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary_path, path)
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    written.map_err(|source| InstanceError::Write {
-        path: path.to_path_buf(),
-        source,
-    })
-}
-
-/// Create the temporary file an instance file is written to.
-///
-/// The file is created, never opened: an existing file is never truncated.
-/// A name that is taken is skipped.
-fn create_temporary_file(path: &Path) -> io::Result<(PathBuf, fs::File)> {
-    for counter in 0..TEMPORARY_FILE_ATTEMPTS {
-        let candidate = temporary_path_for(path, counter);
-        match create_private_file(&candidate) {
-            Ok(file) => return Ok((candidate, file)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
         }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        format!("no free temporary file name for {}", path.display()),
-    ))
-}
-
-/// The path of the temporary file an instance file is written to.
-///
-/// The name carries the process id and the time, so two processes rarely
-/// pick the same name. `counter` separates the names of one process.
-fn temporary_path_for(path: &Path, counter: u32) -> PathBuf {
-    let name = file_name_of(path);
-    let stamp = Utc::now().timestamp_nanos_opt().unwrap_or_default();
-    path.with_file_name(format!(
-        "{name}.tmp-{}-{stamp}-{counter}",
-        std::process::id()
-    ))
-}
-
-/// Create a directory with owner only permissions.
-fn create_private_dir(path: &Path) -> io::Result<()> {
-    if path.is_dir() {
-        return Ok(());
-    }
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    builder.mode(PRIVATE_DIR_MODE);
-    builder.create(path)?;
-    restrict_permissions(path, PRIVATE_DIR_MODE)
-}
-
-/// Create a file with owner only permissions.
-///
-/// The file is created, never opened: an existing file is never truncated.
-fn create_private_file(path: &Path) -> io::Result<fs::File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    options.mode(PRIVATE_FILE_MODE);
-    let file = options.open(path)?;
-    // The mode only applies to a file that this call creates and it is
-    // filtered through the process umask, so the mode of the file is set
-    // explicitly as well: an existing file must never keep a wider mode.
-    if let Err(error) = restrict_permissions(path, PRIVATE_FILE_MODE) {
-        drop(file);
-        let _ = fs::remove_file(path);
-        return Err(error);
-    }
-    Ok(file)
-}
-
-/// Restrict `path` to `mode`.
-fn restrict_permissions(path: &Path, mode: u32) -> io::Result<()> {
-    let metadata = fs::metadata(path)?;
-    if metadata.permissions().mode() & 0o777 != mode {
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
-    }
-    Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -601,9 +557,14 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
+    use chrono::{TimeZone, Utc};
     use serde_json::Value;
 
-    use super::{BrowserInstance, InstanceStatus, InstanceStore};
+    use super::{
+        format_timestamp, log_root_for, BrowserInstance, InstanceError, InstanceStatus,
+        InstanceStore,
+    };
+    use crate::paths::AppPaths;
 
     /// The key names the macOS app writes (R-39).
     const MACOS_KEYS: [&str; 22] = [
@@ -762,8 +723,17 @@ mod tests {
         let path = dir.path().join("instances.json");
         let store = InstanceStore::load(path).unwrap();
 
-        assert!(store.set_status("nope", InstanceStatus::Stopped).is_err());
-        assert!(store.remove("nope").is_err());
+        let status = store.set_status("nope", InstanceStatus::Stopped);
+        match status {
+            Err(InstanceError::UnknownId(id)) => assert_eq!(id, "nope"),
+            other => panic!("an unknown id must be reported as such, the call returned {other:?}"),
+        }
+
+        let removal = store.remove("nope");
+        match removal {
+            Err(InstanceError::UnknownId(id)) => assert_eq!(id, "nope"),
+            other => panic!("an unknown id must be reported as such, the call returned {other:?}"),
+        }
     }
 
     #[test]
@@ -981,5 +951,72 @@ mod tests {
 
         assert_eq!(store.list().len(), 1);
         assert_eq!(store.running().len(), 1);
+    }
+
+    #[test]
+    fn writes_the_timestamp_in_the_canonical_shape() {
+        let moment = Utc.with_ymd_and_hms(2026, 12, 11, 13, 24, 0).unwrap();
+
+        let text = format_timestamp(&moment);
+
+        assert_eq!(
+            text, "2026-12-11T13:24:00Z",
+            "the timestamp must carry the Z suffix and a fixed width"
+        );
+        assert_eq!(text.len(), 20, "the format must not change its width");
+    }
+
+    #[test]
+    fn compares_two_timestamps_as_strings() {
+        let earlier = Utc.with_ymd_and_hms(2026, 12, 11, 13, 24, 0).unwrap();
+        let later = Utc.with_ymd_and_hms(2026, 12, 11, 13, 24, 1).unwrap();
+
+        let earlier_text = format_timestamp(&earlier);
+        let later_text = format_timestamp(&later);
+
+        assert!(
+            earlier_text < later_text,
+            "the lexical order of two timestamps must be their chronological order"
+        );
+        assert!(
+            later_text > earlier_text,
+            "the lexical order of two timestamps must be their chronological order"
+        );
+    }
+
+    #[test]
+    fn tells_the_log_about_a_corrupt_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("instances.json");
+        fs::write(&path, b"{ this is not json").unwrap();
+
+        let store = InstanceStore::load(path).unwrap();
+        assert!(store.list().is_empty());
+
+        let logs = dir.path().join("logs");
+        let mut contents = String::new();
+        for entry in fs::read_dir(&logs).unwrap() {
+            let entry = entry.unwrap();
+            contents.push_str(&fs::read_to_string(entry.path()).unwrap());
+        }
+        assert!(
+            contents.contains("instances.corrupt"),
+            "the log must name the event, it holds {contents:?}"
+        );
+        assert!(
+            !contents.contains("this is not json"),
+            "the log must not quote the content of the file, it holds {contents:?}"
+        );
+    }
+
+    #[test]
+    fn the_log_root_is_the_log_directory_of_the_layout() {
+        let paths = AppPaths::resolve(None, None, Path::new("/home/u"));
+
+        assert_eq!(
+            log_root_for(&paths.instances_file),
+            paths.logs_dir,
+            "the diagnostic log of the instance file must land in the log directory of the layout"
+        );
     }
 }
