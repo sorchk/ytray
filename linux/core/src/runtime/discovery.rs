@@ -450,6 +450,12 @@ fn architecture_label(target: &str) -> &'static str {
     }
 }
 
+/// How often the browser is started again while its binary is busy.
+const SPAWN_RETRIES: usize = 10;
+
+/// The longest wait between two attempts to start a busy browser.
+const SPAWN_RETRY_DELAY: Duration = Duration::from_millis(50);
+
 /// Ask the browser for its version.
 ///
 /// The browser is killed when it does not answer within `timeout`; `None` is
@@ -461,23 +467,53 @@ fn architecture_label(target: &str) -> &'static str {
 /// The same behaviour is reproduced here: stdout is parsed first, stderr is
 /// the fallback.
 async fn probe_browser_version(executable: &Path, timeout: Duration) -> Option<String> {
-    let child = tokio::process::Command::new(executable)
+    let child = spawn_browser(executable).await.ok()?;
+    let output = tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .ok()?
+        .ok()?;
+    if let Some(version) = parse_browser_version(&String::from_utf8_lossy(&output.stdout)) {
+        return Some(version);
+    }
+    parse_browser_version(&String::from_utf8_lossy(&output.stderr))
+}
+
+/// Start the browser for the version probe.
+///
+/// `execve()` refuses to run a file that is still open for writing somewhere
+/// else and reports `ETXTBSY`. The browser binary is rewritten while it is
+/// probed — the installer replaces a managed runtime in place — and a process
+/// that is started at the same moment inherits the descriptor of the writer
+/// and keeps the file busy until that process has exec'd. The condition is
+/// transient, so the start is repeated while the binary is busy; after
+/// [`SPAWN_RETRIES`] attempts the error is handed to the caller.
+async fn spawn_browser(executable: &Path) -> std::io::Result<tokio::process::Child> {
+    let mut delay = Duration::from_millis(1);
+    for _ in 0..SPAWN_RETRIES {
+        match browser_command(executable).spawn() {
+            Ok(child) => return Ok(child),
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(SPAWN_RETRY_DELAY);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    // The last attempt reports the error to the caller.
+    browser_command(executable).spawn()
+}
+
+/// The command that asks a browser for its version.
+fn browser_command(executable: &Path) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(executable);
+    command
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         // Killing on drop stops the browser when the timeout fires.
-        .kill_on_drop(true)
-        .spawn()
-        .ok()?;
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .ok()?;
-    let output = output.ok()?;
-    if let Some(version) = parse_browser_version(&String::from_utf8_lossy(&output.stdout)) {
-        return Some(version);
-    }
-    parse_browser_version(&String::from_utf8_lossy(&output.stderr))
+        .kill_on_drop(true);
+    command
 }
 
 #[cfg(test)]
@@ -858,6 +894,40 @@ mod tests {
         write_script(&executable, "echo 'Google Chrome 126.0.6478.127' >&2\n");
 
         let version = probe_browser_version(&executable, Duration::from_secs(5)).await;
+
+        assert_eq!(version.as_deref(), Some("126.0.6478.127"));
+    }
+
+    /// A binary that somebody else still holds open for writing cannot be
+    /// executed; the probe waits for the writer instead of giving up.
+    #[tokio::test]
+    async fn the_probe_waits_for_a_browser_that_is_still_being_written() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let executable = dir.path().join("chrome");
+        write_script(&executable, "echo 'Google Chrome 126.0.6478.127' >&2\n");
+
+        // A writer that keeps the binary open for writing for a moment. The
+        // file is opened for appending, so the script itself survives. The
+        // marker tells the test that the writer has the file open.
+        let marker = dir.path().join("writer-is-ready");
+        let mut writer = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exec 3>>\"$1\"; : > \"$2\"; sleep 0.05")
+            .arg("writer")
+            .arg(&executable)
+            .arg(&marker)
+            .spawn()
+            .expect("writer");
+        for _ in 0..200 {
+            if marker.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(marker.exists(), "the writer did not open the browser");
+
+        let version = probe_browser_version(&executable, Duration::from_secs(5)).await;
+        let _ = writer.wait();
 
         assert_eq!(version.as_deref(), Some("126.0.6478.127"));
     }
