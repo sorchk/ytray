@@ -5,3 +5,5 @@
 //! rest of the core crate (and the Tauri shell) can work with.
 
 pub mod discovery;
+pub mod installer;
+pub mod mirror;
