@@ -251,6 +251,11 @@ impl PageMcpServer {
     }
 
     /// Whether the request carries the bearer token.
+    ///
+    /// The token is compared as it is: the macOS service takes the rest of
+    /// the header as it is and compares it with the token
+    /// (`darwin/Sources/YTray/YTrayMCPService.swift:209`), so a blank around
+    /// the token makes the request fail.
     fn authorized(&self, request: &Request) -> bool {
         let Some(header) = header_text(request, header::AUTHORIZATION) else {
             return false;
@@ -261,7 +266,7 @@ impl PageMcpServer {
         let Ok(expected) = self.token() else {
             return false;
         };
-        constant_time_eq(provided.trim().as_bytes(), expected.as_bytes())
+        constant_time_eq(provided.as_bytes(), expected.as_bytes())
     }
 
     /// Answer one request.
@@ -289,7 +294,10 @@ impl PageMcpServer {
             );
         }
         if let Some(version) = header_text(&request, "mcp-protocol-version") {
-            if !SUPPORTED_PROTOCOL_VERSIONS.contains(&version.trim()) {
+            // The version is compared as it is: the macOS service looks for
+            // the version in its list without trimming it
+            // (`darwin/Sources/YTray/YTrayMCPService.swift:190`).
+            if !SUPPORTED_PROTOCOL_VERSIONS.contains(&version.as_str()) {
                 return text_response(StatusCode::BAD_REQUEST, "Unsupported MCP-Protocol-Version");
             }
         }
@@ -363,11 +371,7 @@ impl PageMcpServer {
         let Some(object) = params.and_then(Value::as_object) else {
             return Err((-32602, "Missing tool name".to_string()));
         };
-        let Some(name) = object
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|name| !name.is_empty())
-        else {
+        let Some(name) = object.get("name").and_then(Value::as_str) else {
             return Err((-32602, "Missing tool name".to_string()));
         };
         let arguments = match object.get("arguments") {
@@ -448,7 +452,15 @@ impl PageMcpServer {
     }
 
     /// The `get_page_content` tool.
+    ///
+    /// The browser is chosen before the arguments of the tool are checked
+    /// again: the macOS service does the same
+    /// (`darwin/Sources/YTray/YTrayMCPService.swift:415`).
     async fn get_page_content(&self, arguments: &Map<String, Value>) -> Value {
+        let instance = match select_instance(&self.store, arguments) {
+            Ok(instance) => instance,
+            Err(message) => return tool_error(&message),
+        };
         let max_chars = match arguments.get("max_chars") {
             None => DEFAULT_MAX_CHARS,
             Some(Value::Number(number)) => match number.as_i64() {
@@ -469,10 +481,6 @@ impl PageMcpServer {
             Some(Value::Bool(value)) => *value,
             Some(_) => return tool_error("include_html 必须是布尔值"),
         };
-        let instance = match select_instance(&self.store, arguments) {
-            Ok(instance) => instance,
-            Err(message) => return tool_error(&message),
-        };
         let limit = max_chars.clamp(MIN_MAX_CHARS, MAX_MAX_CHARS);
         let expression = page_expression(limit, include_html);
         let page = match cdp::evaluate(instance.debug_port, &expression).await {
@@ -483,7 +491,15 @@ impl PageMcpServer {
     }
 
     /// The `evaluate_javascript` tool.
+    ///
+    /// The browser is chosen before the expression is checked: the macOS
+    /// service does the same
+    /// (`darwin/Sources/YTray/YTrayMCPService.swift:428`).
     async fn evaluate_javascript(&self, arguments: &Map<String, Value>) -> Value {
+        let instance = match select_instance(&self.store, arguments) {
+            Ok(instance) => instance,
+            Err(message) => return tool_error(&message),
+        };
         let expression = match arguments.get("expression") {
             Some(Value::String(expression)) => expression.clone(),
             _ => return tool_error(EXPRESSION_INVALID),
@@ -491,10 +507,6 @@ impl PageMcpServer {
         if expression.trim().is_empty() || expression.chars().count() > MAX_EXPRESSION_CHARS {
             return tool_error(EXPRESSION_INVALID);
         }
-        let instance = match select_instance(&self.store, arguments) {
-            Ok(instance) => instance,
-            Err(message) => return tool_error(&message),
-        };
         let evaluation = match cdp::evaluate_detailed(instance.debug_port, &expression).await {
             Ok(evaluation) => evaluation,
             Err(error) => return tool_error(&cdp_message(&error)),
@@ -898,11 +910,16 @@ fn tool_success(output: Value) -> Value {
 }
 
 /// The answer of a tool that failed.
+///
+/// The macOS service answers a failed tool with the same shape as a
+/// successful one: the text, the `structuredContent` and the flag
+/// (`darwin/Sources/YTray/YTrayMCPService.swift:484`).
 fn tool_error(message: &str) -> Value {
     let payload = json!({"error": message});
     let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
     json!({
         "content": [{"type": "text", "text": text}],
+        "structuredContent": payload,
         "isError": true,
     })
 }
@@ -1539,6 +1556,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_token_with_two_spaces_after_the_bearer_prefix_is_unauthorized() {
+        // The macOS service compares the rest of the header as it is
+        // (`darwin/Sources/YTray/YTrayMCPService.swift:209`): the token is
+        // never trimmed, so a second space belongs to the candidate.
+        let harness = harness();
+        let request = build_request(
+            "POST",
+            "/mcp",
+            &[
+                ("host", HOST),
+                ("content-type", "application/json"),
+                (
+                    "authorization",
+                    format!("Bearer  {}", harness.token).as_str(),
+                ),
+            ],
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+        );
+        let (status, _, _) = call(&harness.server, request).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_token_with_a_blank_at_its_end_is_unauthorized() {
+        let harness = harness();
+        let request = build_request(
+            "POST",
+            "/mcp",
+            &[
+                ("host", HOST),
+                ("content-type", "application/json"),
+                (
+                    "authorization",
+                    format!("Bearer {} ", harness.token).as_str(),
+                ),
+            ],
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+        );
+        let (status, _, _) = call(&harness.server, request).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
     async fn a_get_request_is_method_not_allowed() {
         let harness = harness();
         let request = build_request(
@@ -1656,6 +1716,31 @@ mod tests {
                 "the version {version} must be accepted"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_protocol_version_with_a_blank_at_its_end_is_rejected() {
+        // The macOS service compares the version as it is
+        // (`darwin/Sources/YTray/YTrayMCPService.swift:190`): the version is
+        // never trimmed.
+        let harness = harness();
+        let request = build_request(
+            "POST",
+            "/mcp",
+            &[
+                ("host", HOST),
+                ("content-type", "application/json"),
+                ("mcp-protocol-version", "2025-11-25 "),
+                (
+                    "authorization",
+                    format!("Bearer {}", harness.token).as_str(),
+                ),
+            ],
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+        );
+        let (status, _, body) = call(&harness.server, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, "Unsupported MCP-Protocol-Version");
     }
 
     // ---------------------------------------------------------------------
@@ -2066,7 +2151,10 @@ mod tests {
         let answer = call_json(&harness.server, request).await;
         let result = answer["result"].clone();
         assert_eq!(result["isError"], json!(true));
-        assert!(result.get("structuredContent").is_none());
+        assert_eq!(
+            result["structuredContent"],
+            json!({"error": "arguments 必须为对象"})
+        );
         assert_eq!(
             message_of(&result),
             serde_json::to_string_pretty(&json!({"error": "arguments 必须为对象"}))
@@ -2093,6 +2181,31 @@ mod tests {
         let answer = call_json(&harness.server, request).await;
         assert_eq!(answer["error"]["code"], json!(-32602));
         assert_eq!(answer["error"]["message"], json!("Unknown tool: nope"));
+    }
+
+    #[tokio::test]
+    async fn an_empty_tool_name_is_an_unknown_tool() {
+        // The macOS service reads the name as a string
+        // (`darwin/Sources/YTray/YTrayMCPService.swift:374`): an empty name is
+        // a name, so the call ends in the lookup of the tool and not in the
+        // missing name.
+        let harness = harness();
+        let request = build_request(
+            "POST",
+            "/mcp",
+            &[
+                ("host", HOST),
+                ("content-type", "application/json"),
+                (
+                    "authorization",
+                    format!("Bearer {}", harness.token).as_str(),
+                ),
+            ],
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":""}}"#,
+        );
+        let answer = call_json(&harness.server, request).await;
+        assert_eq!(answer["error"]["code"], json!(-32602));
+        assert_eq!(answer["error"]["message"], json!("Unknown tool: "));
     }
 
     // ---------------------------------------------------------------------
@@ -2307,7 +2420,10 @@ mod tests {
         )
         .await;
         assert_eq!(result["isError"], json!(true));
-        assert!(result.get("structuredContent").is_none());
+        assert_eq!(
+            result["structuredContent"],
+            json!({"error": INSTANCE_NOT_FOUND})
+        );
         assert_eq!(
             message_of(&result),
             serde_json::to_string_pretty(&json!({"error": INSTANCE_NOT_FOUND})).unwrap_or_default()
@@ -2473,7 +2589,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_empty_expression_is_a_tool_error() {
+    async fn an_empty_expression_with_a_running_instance_is_refused_by_the_tool_check() {
         let browser = start_fake_browser().await;
         let id = uuid();
         let harness = harness_with(vec![running_instance(&id, browser.port)]);
@@ -2483,6 +2599,34 @@ mod tests {
             message_of(&result),
             message_with("expression 不能为空且不能超过 100000 字符")
         );
+    }
+
+    #[tokio::test]
+    async fn an_empty_expression_without_a_running_instance_reports_the_missing_instance() {
+        let harness = harness();
+        let result = tool_call(&harness, "evaluate_javascript", json!({"expression": ""})).await;
+        assert_eq!(result["isError"], json!(true));
+        assert_eq!(
+            message_of(&result),
+            message_with("当前没有 YTray 浏览器实例在运行")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_out_of_range_max_chars_is_refused_before_the_instance_is_chosen() {
+        // The schema of the macOS service carries the range of `max_chars`
+        // (`darwin/Sources/YTray/YTrayMCPService.swift:317`), so the range is
+        // checked before the browser is chosen: the message of the schema wins
+        // over the message of the missing instance.
+        let harness = harness();
+        for value in [999, 200001] {
+            let result = tool_call(&harness, "get_page_content", json!({"max_chars": value})).await;
+            assert_eq!(result["isError"], json!(true));
+            assert_eq!(
+                message_of(&result),
+                message_with("arguments.max_chars 不符合工具参数定义")
+            );
+        }
     }
 
     #[tokio::test]
@@ -2601,16 +2745,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_tool_has_no_structured_content() {
+    async fn a_failed_tool_carries_the_structured_content_of_the_macos_service() {
         let harness = harness();
         let result = tool_call(&harness, "get_cdp_info", json!({})).await;
         assert_eq!(result["isError"], json!(true));
-        assert!(result.get("structuredContent").is_none());
+        assert_eq!(
+            result["structuredContent"],
+            json!({"error": "当前没有 YTray 浏览器实例在运行"})
+        );
         assert_eq!(
             result["content"].as_array().map(|content| content.len()),
             Some(1)
         );
         assert_eq!(result["content"][0]["type"], json!("text"));
+        assert_eq!(
+            message_of(&result),
+            message_with("当前没有 YTray 浏览器实例在运行")
+        );
     }
 
     // ---------------------------------------------------------------------
