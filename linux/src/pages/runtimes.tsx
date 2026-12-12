@@ -38,22 +38,37 @@ export default function RuntimesPage() {
   const [runtimes, setRuntimes] = useState<RuntimeInfo[]>([]);
   const [settings, setSettings] = useState<SettingsInfo | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  // The list and the settings keep their own error: the failure of one of
+  // them must never hide the failure of the other.
+  const [runtimesError, setRuntimesError] = useState<string | null>(null);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+  // The error of an action of the user (set the default runtime).
+  const [actionError, setActionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [savingID, setSavingID] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
-    try {
-      const [list, current] = await Promise.all([listRuntimes(), getSettings()]);
-      setRuntimes(list);
-      setSettings(current);
-      setError(null);
-    } catch (caught) {
-      setError(toMessage(caught));
-    } finally {
-      setLoading(false);
+    // The two calls are settled on their own: a broken settings file must
+    // never hide the list of the runtimes, and a broken runtime discovery
+    // must never hide the settings.
+    const [listResult, settingsResult] = await Promise.allSettled([
+      listRuntimes(),
+      getSettings(),
+    ]);
+    if (listResult.status === "fulfilled") {
+      setRuntimes(listResult.value);
+      setRuntimesError(null);
+    } else {
+      setRuntimesError(toMessage(listResult.reason));
     }
+    if (settingsResult.status === "fulfilled") {
+      setSettings(settingsResult.value);
+      setSettingsError(null);
+    } else {
+      setSettingsError(toMessage(settingsResult.reason));
+    }
+    setLoading(false);
   }, []);
 
   useEffect(() => {
@@ -68,17 +83,21 @@ export default function RuntimesPage() {
   }, [notice]);
 
   const handleSetDefault = async (runtime: RuntimeInfo) => {
-    if (!settings) return;
+    if (!settings) {
+      setActionError("设置尚未加载，无法设置默认运行时");
+      return;
+    }
     setSavingID(runtime.id);
-    setError(null);
+    setActionError(null);
     try {
       // The settings are read first, so no field of the file is lost.
       await saveSettings({ ...settings, defaultRuntimeID: runtime.id });
       const fresh = await getSettings();
       setSettings(fresh);
+      setSettingsError(null);
       setNotice(`已将「${runtime.name}」设为默认运行时`);
     } catch (caught) {
-      setError(toMessage(caught));
+      setActionError(toMessage(caught));
     } finally {
       setSavingID(null);
     }
@@ -93,13 +112,20 @@ export default function RuntimesPage() {
         </p>
       </header>
 
-      {error ? <div className="text-sm text-destructive">{error}</div> : null}
+      {runtimesError ? (
+        <div className="text-sm text-destructive">运行时加载失败：{runtimesError}</div>
+      ) : null}
+      {settingsError ? (
+        <div className="text-sm text-destructive">设置加载失败：{settingsError}</div>
+      ) : null}
+      {actionError ? <div className="text-sm text-destructive">{actionError}</div> : null}
       {notice ? <div className="text-sm text-muted-foreground">{notice}</div> : null}
 
       {loading ? (
         <div className="text-sm text-muted-foreground">加载中…</div>
       ) : runtimes.length === 0 ? (
-        <div className="text-sm text-muted-foreground">暂无运行时</div>
+        // A failed discovery is not an empty list: the error above says why.
+        runtimesError ? null : <div className="text-sm text-muted-foreground">暂无运行时</div>
       ) : (
         <ul className="flex flex-col gap-2">
           {runtimes.map((runtime) => {

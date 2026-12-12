@@ -48,16 +48,29 @@ const IDENTITY_PALETTE: readonly (readonly [number, number, number])[] = [
  * digit `1` is the letter `A` and the brace `{` is the letter `Z`), and the
  * letters form a base 26 number that points at the palette. The empty badge
  * has the ordinal 0 and is the first colour of the palette.
+ *
+ * The ordinal is a `u64` in the core, and the core **saturates** instead of
+ * overflowing (`saturating_mul(26).saturating_add(letter)`), so the ceiling
+ * is `u64::MAX` (2^64-1) and not `Number.MAX_SAFE_INTEGER` (2^53-1). The
+ * ordinal is therefore computed with `BigInt`, and the saturation is checked
+ * before the multiplication, so a long badge gives the very same colour as
+ * the core.
  */
 export function identityColor(badge: string): string {
-  let ordinal = 0;
+  // The ceiling of the core: `u64::MAX`.
+  const ceiling = (1n << 64n) - 1n;
+  let ordinal = 0n;
   for (const character of badge.toUpperCase()) {
     const scalar = character.codePointAt(0) ?? 0;
-    const letter = Math.min(26, Math.max(1, scalar - 64));
-    // The core saturates instead of overflowing (identity.rs, lines 101).
-    ordinal = Math.min(Number.MAX_SAFE_INTEGER, ordinal * 26 + letter);
+    const letter = BigInt(Math.min(26, Math.max(1, scalar - 64)));
+    // The core saturates instead of overflowing (identity.rs, lines 101):
+    // `partial.saturating_mul(26).saturating_add(letter)`.
+    ordinal = ordinal > (ceiling - letter) / 26n ? ceiling : ordinal * 26n + letter;
   }
-  const index = (Math.max(1, ordinal) - 1) % IDENTITY_PALETTE.length;
+  // The modulo is done on the `BigInt`, so the precision of a `number` never
+  // touches the index.
+  const base = ordinal > 1n ? ordinal : 1n;
+  const index = Number((base - 1n) % BigInt(IDENTITY_PALETTE.length));
   const [red, green, blue] = IDENTITY_PALETTE[index];
   return `rgb(${red}, ${green}, ${blue})`;
 }
@@ -69,9 +82,16 @@ const STATUS_LABEL: Record<InstanceStatus, string> = {
   failed: "失败 (failed)",
 };
 
-/** The class of the badge of a status. */
+/**
+ * The class of the badge of a status.
+ *
+ * The page shell never puts the `dark` class on the root element and the
+ * stylesheet defines the dark variant as `&:is(.dark *)`
+ * (`linux/src/styles.css`), so a variant of the dark theme would never
+ * match anything.
+ */
 const STATUS_CLASS: Record<InstanceStatus, string> = {
-  running: "text-emerald-600 dark:text-emerald-400",
+  running: "text-emerald-600",
   stopped: "text-muted-foreground",
   failed: "text-destructive",
 };
@@ -99,7 +119,12 @@ export default function InstancesPage() {
   const [instances, setInstances] = useState<InstanceInfo[]>([]);
   const [runtimes, setRuntimes] = useState<RuntimeInfo[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  // The two loaders keep their own error: the failure of one of them must
+  // never hide the failure of the other.
+  const [instancesError, setInstancesError] = useState<string | null>(null);
+  const [runtimesError, setRuntimesError] = useState<string | null>(null);
+  // The error of an action of the user (open, focus, stop).
+  const [actionError, setActionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   // The history switch: the list is asked again with or without the history.
@@ -110,7 +135,10 @@ export default function InstancesPage() {
   // The form of a new instance.
   const [url, setUrl] = useState("");
   const [runtimeId, setRuntimeId] = useState("");
-  const [useProxy, setUseProxy] = useState(true);
+  // The launch mode: without a proxy by default, like the macOS launch
+  // wizard (`usePresetProxy = false`). A new machine has no proxy listening
+  // on the preset address, so the default must be the direct connection.
+  const [useProxy, setUseProxy] = useState(false);
   const [opening, setOpening] = useState(false);
 
   // The instance the confirmation sheet waits for.
@@ -122,9 +150,9 @@ export default function InstancesPage() {
     try {
       const list = await listInstances(includeHistory);
       setInstances(list);
-      setError(null);
+      setInstancesError(null);
     } catch (caught) {
-      setError(toMessage(caught));
+      setInstancesError(toMessage(caught));
     } finally {
       setLoading(false);
     }
@@ -134,8 +162,9 @@ export default function InstancesPage() {
     try {
       const list = await listRuntimes();
       setRuntimes(list);
+      setRuntimesError(null);
     } catch (caught) {
-      setError(toMessage(caught));
+      setRuntimesError(toMessage(caught));
     }
   }, []);
 
@@ -177,11 +206,11 @@ export default function InstancesPage() {
     event.preventDefault();
     const target = url.trim();
     if (target.length === 0) {
-      setError("请输入要打开的地址");
+      setActionError("请输入要打开的地址");
       return;
     }
     setOpening(true);
-    setError(null);
+    setActionError(null);
     try {
       const outcome = await openInstance({
         url: target,
@@ -193,19 +222,19 @@ export default function InstancesPage() {
       setNotice(`实例已打开（${outcome.launchStatus}）`);
       await loadInstances();
     } catch (caught) {
-      setError(toMessage(caught));
+      setActionError(toMessage(caught));
     } finally {
       setOpening(false);
     }
   };
 
   const handleFocus = async (instance: InstanceInfo) => {
-    setError(null);
+    setActionError(null);
     try {
       await focusInstance(instance.id);
       setNotice(`已聚焦 ${instance.name}`);
     } catch (caught) {
-      setError(toMessage(caught));
+      setActionError(toMessage(caught));
     }
   };
 
@@ -213,14 +242,14 @@ export default function InstancesPage() {
     if (!stopTarget) return;
     const target = stopTarget;
     setStopping(true);
-    setError(null);
+    setActionError(null);
     try {
       await stopInstance(target.id);
       setStopTarget(null);
       setNotice(`已停止 ${target.name}`);
       await loadInstances();
     } catch (caught) {
-      setError(toMessage(caught));
+      setActionError(toMessage(caught));
     } finally {
       setStopping(false);
     }
@@ -274,20 +303,27 @@ export default function InstancesPage() {
                 </option>
               ))}
             </select>
-            {noRuntimes ? (
+            {runtimesError ? (
+              <p className="text-xs text-destructive">运行时加载失败</p>
+            ) : noRuntimes ? (
               <p className="text-xs text-destructive">未发现运行时</p>
             ) : null}
           </div>
 
-          <label className="flex items-center gap-2 text-sm">
-            <input
-              type="checkbox"
-              checked={useProxy}
-              onChange={(event) => setUseProxy(event.target.checked)}
-              disabled={noRuntimes}
-            />
-            使用代理
-          </label>
+          <div className="flex flex-col gap-1">
+            <label className="flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={useProxy}
+                onChange={(event) => setUseProxy(event.target.checked)}
+                disabled={noRuntimes}
+              />
+              使用 HTTP 代理启动
+            </label>
+            <p className="text-xs text-muted-foreground">
+              启动方式：{useProxy ? "使用 HTTP 代理启动" : "无代理（直连）"}
+            </p>
+          </div>
 
           <div className="flex items-center gap-2">
             <Button type="submit" disabled={noRuntimes || opening || url.trim().length === 0}>
@@ -316,13 +352,20 @@ export default function InstancesPage() {
         </label>
       </div>
 
-      {error ? <div className="text-sm text-destructive">{error}</div> : null}
+      {instancesError ? (
+        <div className="text-sm text-destructive">实例加载失败：{instancesError}</div>
+      ) : null}
+      {runtimesError ? (
+        <div className="text-sm text-destructive">运行时加载失败：{runtimesError}</div>
+      ) : null}
+      {actionError ? <div className="text-sm text-destructive">{actionError}</div> : null}
       {notice ? <div className="text-sm text-muted-foreground">{notice}</div> : null}
 
       {loading ? (
         <div className="text-sm text-muted-foreground">加载中…</div>
       ) : running.length === 0 && history.length === 0 ? (
-        <div className="text-sm text-muted-foreground">暂无实例</div>
+        // A failed load is not an empty list: the error above says why.
+        instancesError ? null : <div className="text-sm text-muted-foreground">暂无实例</div>
       ) : (
         <div className="flex flex-col gap-6">
           {running.length > 0 ? (
