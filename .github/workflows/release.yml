@@ -35,6 +35,7 @@ jobs:
           test -n "$(bash script/release-notes.sh "$version")"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           python3 -m unittest discover -s script/tests -v
+          bash script/tests/test_verify_release_cdn.sh
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
 
       - uses: ./.github/actions/setup-browser-extension

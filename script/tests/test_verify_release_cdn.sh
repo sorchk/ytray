@@ -106,7 +106,7 @@ build_mixed_manifest() {
 
 # run_verify <manifest> [platforms]
 # Prints the combined output of the manifest validation and returns its exit code.
-# "platforms" is a space separated list; the literal UNSET means that
+# "platforms" is a space or comma separated list; the literal UNSET means that
 # EXPECTED_PLATFORMS is not exported at all.
 run_verify() {
   local manifest="$1" platforms="${2:-UNSET}"
@@ -214,6 +214,22 @@ expect_fail "6 assets with an unexpected platform fail with EXPECTED_PLATFORMS='
 # 11. A manifest with the expected asset count but a foreign platform fails too.
 expect_fail "4 assets with a foreign platform fail with EXPECTED_PLATFORMS='darwin windows'" \
   "$MANIFEST_MIXED" "darwin windows" "solaris"
+
+# 12. A comma separated platform list behaves like a space separated one:
+#     both spellings have to be accepted and both have to succeed.
+comma_status=0
+space_status=0
+comma_output="$(run_verify "$MANIFEST_ALL" "darwin,windows,linux")" || comma_status=$?
+space_output="$(run_verify "$MANIFEST_ALL" "darwin windows linux")" || space_status=$?
+if [[ "$comma_status" -eq 0 && "$space_status" -eq 0 ]]; then
+  report_ok "comma separated EXPECTED_PLATFORMS='darwin,windows,linux' behaves like 'darwin windows linux'"
+else
+  report_not_ok "comma separated EXPECTED_PLATFORMS='darwin,windows,linux' behaves like 'darwin windows linux' (comma exit $comma_status: $comma_output; space exit $space_status: $space_output)"
+fi
+
+# 13. A duplicated platform name is rejected with a clear error.
+expect_fail "EXPECTED_PLATFORMS='darwin darwin linux' fails" \
+  "$MANIFEST_ALL" "darwin darwin linux" "duplicate platform in EXPECTED_PLATFORMS: darwin"
 
 if [[ "$failures" -eq 0 ]]; then
   echo "verify-release-cdn manifest checks passed ($checks checks)"
