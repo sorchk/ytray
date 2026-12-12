@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { getSettings, listRuntimes, saveSettings } from "@/lib/api";
 import type { RuntimeInfo, SettingsInfo } from "@/lib/types";
+import { toMessage } from "@/lib/utils";
 
 /** The word of a source, in Chinese and with the raw value in brackets. */
 const SOURCE_LABEL: Record<string, string> = {
@@ -19,22 +20,6 @@ const KIND_LABEL: Record<string, string> = {
   edge: "Edge (edge)",
   chromeForTesting: "Chrome for Testing (chromeForTesting)",
 };
-
-/**
- * The text of an error.
- *
- * A Tauri command hands its error back as a string, but a rejected promise
- * may also carry an `Error` or an object with a `message`.
- */
-export function toMessage(error: unknown): string {
-  if (typeof error === "string") return error;
-  if (error instanceof Error) return error.message;
-  if (error && typeof error === "object" && "message" in error) {
-    const message = (error as { message?: unknown }).message;
-    if (typeof message === "string") return message;
-  }
-  return String(error);
-}
 
 /**
  * Whether an identifier is the default runtime.
