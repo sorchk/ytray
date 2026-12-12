@@ -16,6 +16,7 @@ pub mod paths;
 pub mod process;
 pub mod runtime;
 pub mod settings;
+pub mod shell;
 
 #[cfg(test)]
 mod tests {

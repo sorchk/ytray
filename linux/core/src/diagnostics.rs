@@ -34,6 +34,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use chrono::{NaiveDate, TimeDelta, Utc};
+use serde::Serialize;
 
 /// Number of days kept when no explicit retention window is given.
 const DEFAULT_DAYS_TO_KEEP: usize = 14;
@@ -74,6 +75,19 @@ const LOG_DIR_MODE: u32 = 0o700;
 
 /// Credential schemes whose value is a scheme word plus a secret word.
 const CREDENTIAL_SCHEMES: [&str; 5] = ["bearer", "basic", "digest", "token", "apikey"];
+
+/// One event read back from the diagnostic log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DiagnosticEntry {
+    /// The UTC timestamp of the event, as written in the log.
+    pub timestamp: String,
+    /// The level of the event: `info` or `error`.
+    pub level: String,
+    /// The name of the event.
+    pub event: String,
+    /// The message of the event.
+    pub message: String,
+}
 
 /// A rotating, daily diagnostic log.
 ///
@@ -116,6 +130,49 @@ impl DiagnosticLog {
     /// Failures are ignored on purpose, like [`DiagnosticLog::info`].
     pub fn error(&self, event: &str, error: impl AsRef<str>) {
         self.write("error", event, error.as_ref());
+    }
+
+    /// Read the most recent events, newest first.
+    ///
+    /// The log is read from the current day backwards, one daily file at a
+    /// time, and the events of the current day come first. Within a file the
+    /// lines are read from the bottom up, so the newest event of the whole
+    /// log is the first entry of the result.
+    ///
+    /// * A limit of zero reads nothing and yields an empty list.
+    /// * A file that cannot be read is treated as a file without content.
+    /// * A line that cannot be parsed is skipped: a broken line never
+    ///   becomes an event and never fails the read.
+    /// * The read stops as soon as the limit is reached, so the older days
+    ///   are not touched at all.
+    pub fn recent_entries(&self, limit: usize) -> Vec<DiagnosticEntry> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut entries: Vec<DiagnosticEntry> = Vec::new();
+        let mut date = Utc::now().date_naive();
+        let oldest = self.oldest_kept_date();
+        loop {
+            if let Ok(text) = fs::read_to_string(self.path_for(date)) {
+                let mut of_the_day: Vec<DiagnosticEntry> =
+                    text.lines().filter_map(parse_log_line).collect();
+                of_the_day.reverse();
+                for entry in of_the_day {
+                    entries.push(entry);
+                    if entries.len() >= limit {
+                        return entries;
+                    }
+                }
+            }
+            if date <= oldest {
+                break;
+            }
+            let Some(previous) = date.pred_opt() else {
+                break;
+            };
+            date = previous;
+        }
+        entries
     }
 
     /// The path of the daily log file of `date`.
@@ -233,6 +290,35 @@ fn restrict_path_permissions(path: &Path, mode: u32) {
             let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
         }
     }
+}
+
+/// Parse one line of a daily log file.
+///
+/// The line has the shape `<timestamp> [<level>] <event> <message>`. The
+/// timestamp and the level are cut apart at the first `" ["`, the level ends
+/// at the first `"]"`, and the rest is cut at its first space into the event
+/// name and the message.
+///
+/// Returns `None` for a line that does not have that shape: a broken line
+/// is skipped, never reported and never guessed at.
+fn parse_log_line(line: &str) -> Option<DiagnosticEntry> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let (timestamp, rest) = line.split_once(" [")?;
+    let (level, rest) = rest.split_once(']')?;
+    let rest = rest.trim_start();
+    let (event, message) = match rest.split_once(' ') {
+        Some((event, message)) => (event, message),
+        None => (rest, ""),
+    };
+    if timestamp.is_empty() || level.is_empty() || event.is_empty() {
+        return None;
+    }
+    Some(DiagnosticEntry {
+        timestamp: timestamp.to_string(),
+        level: level.to_string(),
+        event: event.to_string(),
+        message: message.to_string(),
+    })
 }
 
 /// The date encoded in a daily log file name.
