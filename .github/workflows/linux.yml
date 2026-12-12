@@ -1,0 +1,72 @@
+name: linux
+on:
+  push:
+    paths: ['linux/**', 'contracts/**', 'VERSION', '.github/workflows/linux.yml']
+  pull_request:
+    paths: ['linux/**', 'contracts/**', 'VERSION', '.github/workflows/linux.yml']
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev librsvg2-dev libssl-dev build-essential pkg-config curl file
+      - name: Run core tests
+        run: cargo test -p ytray-core --manifest-path linux/Cargo.toml
+      - name: Check the desktop shell
+        run: cargo check -p ytray-app --manifest-path linux/Cargo.toml
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: linux/package-lock.json
+      - name: Build the front end
+        working-directory: linux
+        run: npm ci && npm run build
+      - name: Build the desktop shell
+        run: cargo build -p ytray-app --manifest-path linux/Cargo.toml
+      - name: Test the desktop shell
+        run: cargo test -p ytray-app --manifest-path linux/Cargo.toml
+      - name: Lint the rust workspace
+        run: cargo clippy --workspace --all-targets --manifest-path linux/Cargo.toml -- -D warnings
+      - name: Check the rust formatting
+        run: cargo fmt --manifest-path linux/Cargo.toml --all -- --check
+  package:
+    runs-on: ubuntu-24.04
+    env:
+      # Tauri writes the bundle into the target directory of the cargo
+      # workspace. The directory is pinned here, so the packaging step below
+      # always finds the bundle, no matter where cargo decides to build.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/linux/src-tauri/target
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev librsvg2-dev libssl-dev build-essential pkg-config curl file wget
+          # The AppImage tooling of Tauri runs an AppImage itself, which needs
+          # the FUSE runtime. Ubuntu 24.04 ships it as libfuse2t64, the older
+          # releases call it libfuse2.
+          sudo apt-get install -y libfuse2t64 || sudo apt-get install -y libfuse2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: linux/package-lock.json
+      - name: Install the front end dependencies
+        run: npm ci --prefix linux
+      - name: Read the version of the release
+        run: echo "version=$(tr -d '[:space:]' < VERSION)" >> "$GITHUB_ENV"
+      - name: Build the app image and the deb
+        run: |
+          npm run tauri build --prefix linux -- --config "{\"version\":\"$version\"}"
+      - name: Name the release assets
+        run: |
+          bash script/package-linux.sh --bundle-dir linux/src-tauri/target/release/bundle --version "$version" --arch amd64 --out-dir dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-amd64
+          path: dist/
+          if-no-files-found: error

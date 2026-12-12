@@ -4,6 +4,8 @@ __pycache__/
 .swiftpm/
 darwin/.build/
 dist/
+# Linux 桌面端前端（Task 15a）：构建产物随仓库提交，13a-4 起的 Tauri 构建直接用它
+!linux/dist/
 *.xcuserstate
 
 # C# / .NET build artifacts
@@ -57,3 +59,17 @@ windows/development/FodyWeavers.xsd
 
 # git worktrees (isolated feature workspaces)
 .worktrees/
+
+# Rust build artifacts and local CARGO_HOME
+target/
+.cargo-home/
+
+# The schemas that the tauri build generates
+linux/src-tauri/gen/
+
+# npm 缓存（~/.npm 只读，Linux 前端用仓库内的缓存目录）
+.npm-cache/
+linux/.npm-cache/
+
+# TypeScript 增量构建信息
+*.tsbuildinfo

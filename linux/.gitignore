@@ -1,0 +1,6 @@
+/target/
+/node_modules/
+/src-tauri/target/
+
+# /dist/ 不再忽略：Task 15a 起前端构建产物随仓库提交，
+# 13a-4 起的 Tauri 构建直接用 linux/dist（tauri.conf.json 的 frontendDist）。

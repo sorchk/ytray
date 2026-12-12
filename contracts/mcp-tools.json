@@ -1,0 +1,212 @@
+{
+  "schemaVersion": 1,
+  "servers": {
+    "instance": {
+      "port": 19222,
+      "tools": [
+        {
+          "name": "list_browser_runtimes",
+          "description": "List browser runtimes available to YTray. Use a runtime id with open_browser_instance.",
+          "inputSchema": {
+            "type": "object",
+            "additionalProperties": false
+          },
+          "annotations": {
+            "readOnlyHint": true,
+            "idempotentHint": true
+          }
+        },
+        {
+          "name": "list_browser_instances",
+          "description": "List YTray browser instances. Running instances are returned by default.",
+          "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "include_history": {
+                "type": "boolean",
+                "default": false,
+                "description": "Include stopped historical instances."
+              }
+            }
+          },
+          "annotations": {
+            "readOnlyHint": true,
+            "idempotentHint": true
+          }
+        },
+        {
+          "name": "open_browser_instance",
+          "description": "Open a new browser instance, or restore a stopped history instance by id.",
+          "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "instance_id": {
+                "type": "string",
+                "description": "Optional stopped history instance id to restore."
+              },
+              "url": {
+                "type": "string",
+                "description": "Optional http, https, chrome, or about URL to open."
+              },
+              "runtime_id": {
+                "type": "string",
+                "description": "Optional runtime id from list_browser_runtimes."
+              },
+              "use_proxy": {
+                "type": "boolean",
+                "default": false,
+                "description": "Use the proxy preset currently configured in YTray."
+              }
+            }
+          },
+          "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": false
+          }
+        },
+        {
+          "name": "focus_browser_instance",
+          "description": "Bring a running YTray browser instance to the foreground.",
+          "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "instance_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "instance_id"
+            ]
+          },
+          "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": true
+          }
+        },
+        {
+          "name": "stop_browser_instance",
+          "description": "Stop a running YTray browser instance while preserving it in history.",
+          "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "instance_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "instance_id"
+            ]
+          },
+          "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": true
+          }
+        }
+      ]
+    },
+    "page": {
+      "port": 51373,
+      "tools": [
+        {
+          "name": "list_instances",
+          "description": "List browser instances currently opened by the user in YTray. Sensitive launch settings and profile paths are omitted.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          },
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+          }
+        },
+        {
+          "name": "get_cdp_info",
+          "description": "Get the localhost CDP endpoint, browser version metadata, and open targets for a running YTray instance.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "instance_id": {
+                "type": "string",
+                "description": "YTray instance UUID. May be omitted only when exactly one browser is running."
+              }
+            },
+            "additionalProperties": false
+          },
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+          }
+        },
+        {
+          "name": "get_page_content",
+          "description": "Read the title, URL, visible text, and optionally HTML of the active page in a running YTray browser.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "instance_id": {
+                "type": "string",
+                "description": "YTray instance UUID. May be omitted only when exactly one browser is running."
+              },
+              "max_chars": {
+                "type": "integer",
+                "minimum": 1000,
+                "maximum": 200000,
+                "default": 50000
+              },
+              "include_html": {
+                "type": "boolean",
+                "default": false
+              }
+            },
+            "additionalProperties": false
+          },
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+          }
+        },
+        {
+          "name": "evaluate_javascript",
+          "description": "Execute JavaScript in the active page of a running YTray browser and return the CDP Runtime.evaluate result.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "instance_id": {
+                "type": "string",
+                "description": "YTray instance UUID. May be omitted only when exactly one browser is running."
+              },
+              "expression": {
+                "type": "string",
+                "description": "JavaScript expression, up to 100000 characters"
+              }
+            },
+            "required": [
+              "expression"
+            ],
+            "additionalProperties": false
+          },
+          "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": true
+          }
+        }
+      ]
+    }
+  }
+}

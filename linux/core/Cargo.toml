@@ -1,0 +1,43 @@
+[package]
+name = "ytray-core"
+version.workspace = true
+edition.workspace = true
+# Inherit the workspace MSRV so that `workspace.package.rust-version` is used.
+rust-version.workspace = true
+license.workspace = true
+
+# Pin the library name so the crate contract does not depend on the package name.
+[lib]
+name = "ytray_core"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+axum = { version = "0.8", features = ["ws"] }
+tokio-tungstenite = "0.24"
+futures-util = "0.3"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+ed25519-dalek = { version = "2", features = ["pkcs8"] }
+# The signals of the browser processes. The crate is already in the lock file
+# as a transitive dependency of tokio, so the direct dependency does not add
+# a new package to the tree.
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+# The dependency set above is fixed by the task brief and is consumed by the
+# core modules added in later tasks. Until then Cargo would warn about every
+# dependency being unused, so the lint is silenced here; it can be dropped
+# again once the modules that use them land.
+[lints.cargo]
+unused_dependencies = "allow"

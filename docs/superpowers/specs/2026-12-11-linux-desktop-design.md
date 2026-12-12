@@ -121,25 +121,31 @@ Ubuntu 22.04 装不上 `webkit2gtk-4.1`，这是硬门槛，README 与官网必�
 
 ```
 linux/
-├── src-tauri/
+├── Cargo.toml                # cargo workspace 根（members: core + src-tauri）
+├── core/                     # crate ytray-core：与 GUI 解耦，可在本机 cargo test
+│   ├── Cargo.toml
+│   ├── src/
+│   │   ├── runtime/          # discovery.rs installer.rs mirror.rs
+│   │   ├── instances.rs      # 实例存储
+│   │   ├── launcher.rs       # 实例启动、停止
+│   │   ├── mcp/              # instance_server.rs page_server.rs mod.rs（工具定义）
+│   │   ├── cdp.rs            # CDP 客户端
+│   │   ├── tray.rs
+│   │   ├── autostart.rs
+│   │   ├── update.rs
+│   │   └── diagnostics.rs
+│   └── tests/                # mcp_contract.rs：跨端工具契约 + 文档一致性测试
+├── src-tauri/                # crate ytray-app：Tauri 壳
 │   ├── Cargo.toml
 │   ├── tauri.conf.json
 │   ├── capabilities/
 │   └── src/
 │       ├── main.rs            # Tauri 入口、托盘、窗口
 │       ├── commands.rs        # invoke 入口
-│       ├── state.rs           # 全局 AppState
-│       └── core/
-│           ├── runtime/       # discovery.rs installer.rs mirror.rs
-│           ├── instance/      # store.rs launcher.rs settings.rs
-│           ├── mcp/           # server.rs tools.rs contract.rs
-│           ├── cdp/           # client.rs
-│           ├── tray.rs
-│           ├── autostart.rs
-│           ├── update.rs
-│           └── diagnostics.rs
-├── src/                      # React 前端
-│   ├── pages/                # runtime.tsx instances.tsx proxy.tsx settings.tsx
+│       ├── lib.rs
+│       └── tray.rs
+├── src/                      # React 前端（WebKitGTK）
+│   ├── pages/                # runtimes.tsx instances.tsx proxy.tsx settings.tsx
 │   ├── components/
 │   ├── lib/                  # 与 site 共享的设计 token 与 MCP 配置视图
 │   └── main.tsx
