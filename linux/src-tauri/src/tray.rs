@@ -27,6 +27,23 @@ const MAIN_WINDOW: &str = "main";
 /// How long the update check may take before it is given up.
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// The release that the tray could offer to install.
+///
+/// The Linux shell does not install a release from the tray: the check of
+/// the update tells the user where to download it, and the wording of the
+/// core that offers the installation of a known release is not used here.
+/// The constant keeps that decision where the menu is built, instead of
+/// leaving a parameter behind that is always empty.
+const NO_RELEASE_TO_INSTALL: Option<&str> = None;
+
+/// The URL of the manifest that the check of the update reads.
+///
+/// The published manifest is the default; the state lets a test put a
+/// manifest of its own in place of it, so that the check can be exercised
+/// without the network and without the published release.
+#[derive(Debug, Clone)]
+pub(crate) struct ManifestUrl(pub(crate) String);
+
 /// One entry of the tray menu, as the shell builds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuEntry {
@@ -46,8 +63,8 @@ pub struct MenuEntry {
 /// `ytray_core::shell::build_tray_menu`; this function only turns the
 /// actions of the core into the ids of the menu items, so that the menu and
 /// the handler cannot drift apart.
-pub fn menu_entries(launching: bool, update_available: Option<&str>) -> Vec<MenuEntry> {
-    shell::build_tray_menu(launching, update_available)
+pub fn menu_entries(launching: bool) -> Vec<MenuEntry> {
+    shell::build_tray_menu(launching, NO_RELEASE_TO_INSTALL)
         .into_iter()
         .map(|entry| MenuEntry {
             id: action_id(&entry.action),
@@ -62,12 +79,8 @@ pub fn menu_entries(launching: bool, update_available: Option<&str>) -> Vec<Menu
 ///
 /// The icon is managed by the application: a tray icon that is dropped takes
 /// its place in the system tray with it.
-pub fn build_tray<R: Runtime>(
-    app: &AppHandle<R>,
-    launching: bool,
-    update_available: Option<&str>,
-) -> tauri::Result<()> {
-    let entries = menu_entries(launching, update_available);
+pub fn build_tray<R: Runtime>(app: &AppHandle<R>, launching: bool) -> tauri::Result<()> {
+    let entries = menu_entries(launching);
     let mut items: Vec<Box<dyn IsMenuItem<R>>> = Vec::with_capacity(entries.len());
     for entry in entries {
         let item: Box<dyn IsMenuItem<R>> = if entry.separator {
@@ -144,16 +157,63 @@ fn action_id(action: &TrayAction) -> &'static str {
     }
 }
 
+/// The actions of the tray, in the order of the menu.
+///
+/// The list holds every action the core knows, so that the reading of an id
+/// cannot answer `None` for an entry of the menu.
+const ALL_ACTIONS: [TrayAction; 7] = [
+    TrayAction::LaunchWithoutProxy,
+    TrayAction::LaunchWithProxy,
+    TrayAction::ShowManager,
+    TrayAction::OpenDiagnostics,
+    TrayAction::CheckUpdate,
+    TrayAction::Quit,
+    TrayAction::Separator,
+];
+
+/// The action of a tray entry, read from its id.
+///
+/// The function is the only place that reads an id, and it reads it out of
+/// the table of the core: there is one table of ids, so that the menu and
+/// the handler cannot drift apart.
+pub(crate) fn action_for_id(id: &str) -> Option<TrayAction> {
+    ALL_ACTIONS
+        .iter()
+        .find(|action| action_id(action) == id)
+        .cloned()
+}
+
+/// Tell the front end that something happened.
+///
+/// The name of the event is the one the front end listens to; the message
+/// is what it shows. Nothing else happens here: the text of the message is
+/// decided by the caller, and a failure to deliver it is written into the
+/// log.
+pub(crate) fn emit_notice<R: Runtime>(handle: &AppHandle<R>, message: String) {
+    if let Err(error) = handle.emit(NOTICE_EVENT, message) {
+        if let Some(state) = handle.try_state::<Arc<AppState>>() {
+            state.diagnostics.error("tray.update", error.to_string());
+        }
+    }
+}
+
 /// Answer a click on a tray entry.
-fn on_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
-    match id {
-        "LaunchWithoutProxy" => launch(app, false),
-        "LaunchWithProxy" => launch(app, true),
-        "ShowManager" => show_manager(app),
-        "OpenDiagnostics" => open_diagnostics(app),
-        "CheckUpdate" => check_update(app),
-        "Quit" => app.exit(0),
-        _ => {}
+///
+/// The id of the entry is read into an action first; the arms of the
+/// dispatch work on the action, so that the spelling of an id is written
+/// down in one place only.
+pub(crate) fn on_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
+    let Some(action) = action_for_id(id) else {
+        return;
+    };
+    match action {
+        TrayAction::LaunchWithoutProxy => launch(app, false),
+        TrayAction::LaunchWithProxy => launch(app, true),
+        TrayAction::ShowManager => show_manager(app),
+        TrayAction::OpenDiagnostics => open_diagnostics(app),
+        TrayAction::CheckUpdate => check_update(app),
+        TrayAction::Quit => app.exit(0),
+        TrayAction::Separator => {}
     }
 }
 
@@ -222,21 +282,33 @@ fn open_diagnostics<R: Runtime>(app: &AppHandle<R>) {
 /// its answer is told to the front end through the notice channel. Nothing is
 /// downloaded here: the check only says whether a newer release exists.
 fn check_update<R: Runtime>(app: &AppHandle<R>) {
-    let state = Arc::clone(app.state::<Arc<AppState>>().inner());
+    let Some(state) = app.try_state::<Arc<AppState>>() else {
+        return;
+    };
+    let state = Arc::clone(state.inner());
     let handle = app.clone();
+    let url = manifest_url(app);
     tauri::async_runtime::spawn(async move {
         let outcome = match update_client() {
-            Ok(client) => ytray_core::update::check_for_update(&client, crate::VERSION)
+            Ok(client) => ytray_core::update::check_for_update_from(&client, &url, crate::VERSION)
                 .await
                 .map_err(|error| error.to_string()),
             Err(error) => Err(error.to_string()),
         };
         let message = update_notice_text(outcome, crate::VERSION);
         state.diagnostics.info("tray.update", message.clone());
-        if let Err(error) = handle.emit(NOTICE_EVENT, message) {
-            state.diagnostics.error("tray.update", error.to_string());
-        }
+        emit_notice(&handle, message);
     });
+}
+
+/// The URL of the manifest that the check reads.
+///
+/// The published manifest is the default; the state of the application may
+/// hold another one.
+fn manifest_url<R: Runtime>(app: &AppHandle<R>) -> String {
+    app.try_state::<ManifestUrl>()
+        .map(|url| url.0.clone())
+        .unwrap_or_else(|| ytray_core::update::MANIFEST_URL.to_string())
 }
 
 /// The client of the update check.
@@ -297,5 +369,21 @@ mod tests {
             ids.push(id);
         }
         assert_eq!(ids.len(), 7);
+    }
+
+    /// The version of a release is read from the name of its asset.
+    ///
+    /// A name of another shape has no version; reading it answers that,
+    /// without stopping the application.
+    #[test]
+    fn the_version_of_a_release_is_read_from_the_name_of_its_asset() {
+        assert_eq!(
+            release_version("YTray-1.2.3-linux-amd64.AppImage"),
+            Some("1.2.3")
+        );
+        assert_eq!(release_version("YTray-linux-amd64.AppImage"), None);
+        assert_eq!(release_version("YTray-1.2.3-linux.AppImage"), None);
+        assert_eq!(release_version("not-a-release"), None);
+        assert_eq!(release_version(""), None);
     }
 }

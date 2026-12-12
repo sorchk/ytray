@@ -8,8 +8,13 @@
 //! avoided here, because the application and the tests go through the same
 //! [`crate::configure`].
 
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tauri::ipc::{CallbackFn, InvokeBody};
@@ -17,10 +22,10 @@ use tauri::test::{
     get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime, INVOKE_KEY,
 };
 use tauri::webview::InvokeRequest;
-use tauri::{App, Manager, WebviewWindow};
+use tauri::{App, Listener, Manager, WebviewWindow};
 use tempfile::TempDir;
 use ytray_core::paths::AppPaths;
-use ytray_core::shell::AppState;
+use ytray_core::shell::{AppState, TrayAction};
 use ytray_core::update::UpdateAsset;
 
 use crate::{configure, tray};
@@ -152,6 +157,165 @@ fn fake_browser(path: &Path) {
     let mut permissions = std::fs::metadata(path).expect("the browser").permissions();
     std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
     std::fs::set_permissions(path, permissions).expect("the permissions of the browser");
+}
+
+/// The notices the shell sent, as the front end receives them.
+///
+/// The channel is the one the shell writes on; the test listens to it and
+/// keeps the messages, so that a test can wait for the answer of a check
+/// that runs in the background.
+#[derive(Clone, Default)]
+struct Notices(Arc<Mutex<Vec<String>>>);
+
+impl Notices {
+    /// The notices of a channel that nothing has written to yet.
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Vec::new())))
+    }
+
+    /// Listen to the notice channel of the shell.
+    ///
+    /// The name of the event is written out here on purpose: the test does
+    /// not ask the shell what the name is, so that a name that changes is
+    /// noticed here.
+    fn listen(&self, app: &App<MockRuntime>) {
+        let notices = self.0.clone();
+        app.listen("ytray://notice", move |event| {
+            let payload = event.payload().to_string();
+            if let Ok(mut notices) = notices.lock() {
+                notices.push(payload);
+            }
+        });
+    }
+
+    /// The first message of the channel, once it has arrived.
+    fn wait(&self, timeout: Duration) -> Option<String> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Ok(notices) = self.0.lock() {
+                if let Some(first) = notices.first() {
+                    return Some(first.clone());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        None
+    }
+}
+
+/// A server that answers with a manifest of the test.
+///
+/// The check of the update reads the manifest of the release pipeline; the
+/// test serves a manifest of its own, so that the check can be exercised
+/// without the network and without the published release.
+struct ManifestServer {
+    /// The URL of the manifest.
+    url: String,
+    /// Whether the server has to stop.
+    stop: Arc<AtomicBool>,
+    /// The thread that serves the manifest.
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ManifestServer {
+    /// Serve the given body at a free port of the loopback.
+    fn new(body: &str) -> Self {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("the port of the manifest server");
+        let port = listener
+            .local_addr()
+            .expect("the address of the manifest server")
+            .port();
+        listener
+            .set_nonblocking(true)
+            .expect("the server waits without blocking");
+        let body = body.as_bytes().to_vec();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_of_thread = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while !stop_of_thread.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => answer(&mut stream, &body),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            url: format!("http://127.0.0.1:{port}/latest.json"),
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// The URL the check of the update has to read.
+    fn url(&self) -> &str {
+        &self.url
+    }
+}
+
+impl Drop for ManifestServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Answer one request of the manifest server.
+fn answer(stream: &mut TcpStream, body: &[u8]) {
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 512];
+    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+        match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => request.extend_from_slice(&buffer[..count]),
+        }
+    }
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+}
+
+/// The id of the entry of the update, as the menu gives it.
+///
+/// The click is sent with the id that the menu itself writes, so that the
+/// menu and the handler cannot drift apart: a name that changes on one side
+/// alone leaves the other side without an entry to answer.
+fn the_id_of_the_update() -> &'static str {
+    tray::menu_entries(false)
+        .into_iter()
+        .find(|entry| entry.id == "CheckUpdate")
+        .map(|entry| entry.id)
+        .expect("the menu has an entry for the check of the update")
+}
+
+/// A manifest of a release, as the release pipeline writes it.
+fn manifest(version: &str) -> String {
+    let filename = format!("YTray-{version}-linux-amd64.AppImage");
+    let url = format!("https://aliyun-oss.yaklang.com/ytray/{version}/{filename}");
+    json!({
+        "schema_version": 1,
+        "product": "ytray",
+        "version": version,
+        "assets": [{
+            "platform": "linux",
+            "architecture": "amd64",
+            "kind": "appimage",
+            "filename": filename,
+            "url": url,
+            "sha256": "a".repeat(64),
+            "size": 4096
+        }]
+    })
+    .to_string()
 }
 
 /// C1: the settings always carry the key of the picked runtime.
@@ -354,7 +518,7 @@ fn the_entry_of_the_desktop_session_points_at_the_binary_that_runs() {
 /// shell may not carry a second copy of them.
 #[test]
 fn the_menu_of_the_tray_is_the_menu_of_the_core() {
-    let entries = tray::menu_entries(false, None);
+    let entries = tray::menu_entries(false);
     let core = ytray_core::shell::build_tray_menu(false, None);
     assert_eq!(
         entries.len(),
@@ -398,11 +562,12 @@ fn the_menu_of_the_tray_is_the_menu_of_the_core() {
 
 /// C6: the menu of the tray follows the state of the application.
 ///
-/// While an instance starts, the entries that start one are not usable; when
-/// a new release is known, the entry of the update says so.
+/// While an instance starts, the entries that start one are not usable; the
+/// entry of the update always offers the check, because the Linux shell
+/// does not install a release from the tray.
 #[test]
 fn the_menu_of_the_tray_follows_the_state_of_the_application() {
-    let launching = tray::menu_entries(true, None);
+    let launching = tray::menu_entries(true);
     assert_eq!(launching[0].label, "正在启动浏览器…");
     assert!(
         !launching[0].enabled,
@@ -417,12 +582,17 @@ fn the_menu_of_the_tray_follows_the_state_of_the_application() {
         "the entry of the manager stays usable"
     );
 
-    let with_update = tray::menu_entries(false, Some("1.2.3"));
-    assert_eq!(with_update[4].label, "安装 YTray v1.2.3…");
-    assert!(
-        with_update[4].enabled,
-        "the entry of the update stays usable"
+    let idle = tray::menu_entries(false);
+    assert_eq!(
+        idle[4].label, "检查 YTray 更新…",
+        "the entry of the update offers the check"
     );
+    assert!(idle[4].enabled, "the entry of the update stays usable");
+    // The core still knows how to name a release that is known; the Linux
+    // shell does not use that wording, because it does not install a
+    // release from the tray.
+    let core = ytray_core::shell::build_tray_menu(false, Some("1.2.3"));
+    assert_eq!(core[4].label, "安装 YTray v1.2.3…");
 }
 
 /// The tip of the tray is the name of the application.
@@ -486,18 +656,180 @@ fn the_check_of_the_update_says_what_it_found() {
         signature: String::new(),
     };
     let text = tray::update_notice_text(Ok(Some(asset)), "1.0.0");
-    assert!(text.contains("1.2.3"), "the text names the release: {text}");
-    assert!(
-        text.contains("1.0.0"),
-        "the text names the running version: {text}"
+    assert_eq!(
+        text, "发现新版本 1.2.3（当前 1.0.0），请到发布页下载",
+        "the text names the release and the running version"
     );
 
     let text = tray::update_notice_text(Ok(None), "1.0.0");
     assert_eq!(text, "当前已是最新版本");
 
     let text = tray::update_notice_text(Err("the host does not answer".to_string()), "1.0.0");
-    assert!(
-        text.contains("检查更新失败") && text.contains("the host does not answer"),
-        "the text tells a failed check apart: {text}"
+    assert_eq!(
+        text, "检查更新失败：the host does not answer",
+        "the text tells a failed check apart and names the reason"
     );
+}
+
+/// A release whose name carries no version is told without one.
+///
+/// The version of a release is read from the name of its asset; a name of
+/// another shape has no version, and the text says so instead of guessing
+/// one — and the text is built without stopping the application.
+#[test]
+fn a_release_without_a_version_in_its_name_is_told_without_one() {
+    let asset = UpdateAsset {
+        platform: "linux".to_string(),
+        architecture: "amd64".to_string(),
+        kind: "appimage".to_string(),
+        filename: "YTray-linux-amd64.AppImage".to_string(),
+        url: "https://example.com/YTray-linux-amd64.AppImage".to_string(),
+        sha256: String::new(),
+        size: 0,
+        signature: String::new(),
+    };
+    let text = tray::update_notice_text(Ok(Some(asset)), "1.0.0");
+    assert_eq!(
+        text, "发现新版本（当前 1.0.0），请到发布页下载",
+        "the text tells that a release was found, without a version"
+    );
+}
+
+/// The id of every entry of the menu names an action.
+///
+/// The menu and the handler have to agree: an entry whose id names no
+/// action is a click that does nothing, and an action that the menu cannot
+/// reach is a feature the user cannot use.
+#[test]
+fn the_id_of_every_entry_of_the_menu_names_an_action() {
+    let entries = tray::menu_entries(false);
+    assert!(!entries.is_empty(), "the menu has entries");
+    for entry in &entries {
+        assert!(
+            tray::action_for_id(entry.id).is_some(),
+            "the entry {} names an action",
+            entry.id
+        );
+    }
+    assert_eq!(
+        tray::action_for_id("CheckUpdate"),
+        Some(TrayAction::CheckUpdate),
+        "the entry of the update names the action of the check"
+    );
+    assert_eq!(
+        tray::action_for_id("NoSuchEntry"),
+        None,
+        "an id that names nothing has no action"
+    );
+}
+
+/// A click on the entry of the update tells the front end that a release was
+/// found.
+///
+/// The click is answered on the channel of the notices, under the name the
+/// front end listens to; the payload is the Chinese text of the answer.
+#[test]
+fn the_click_on_the_update_tells_the_front_end_that_a_release_was_found() {
+    let shell = build_shell(None, None);
+    let server = ManifestServer::new(&manifest("9.9.9"));
+    shell
+        .app
+        .manage(tray::ManifestUrl(server.url().to_string()));
+    let notices = Notices::new();
+    notices.listen(&shell.app);
+
+    tray::on_menu_event(shell.app.handle(), the_id_of_the_update());
+
+    let payload = notices
+        .wait(Duration::from_secs(20))
+        .expect("the notice of the check");
+    let message: String = serde_json::from_str(&payload).expect("the notice carries a message");
+    assert_eq!(
+        message,
+        format!(
+            "发现新版本 9.9.9（当前 {}），请到发布页下载",
+            crate::VERSION
+        ),
+        "the notice names the release that was found"
+    );
+}
+
+/// A click on the entry of the update tells the front end that the
+/// application is up to date.
+///
+/// A check that finds nothing is not a failure: the front end has to be
+/// able to tell the two apart.
+#[test]
+fn the_click_on_the_update_tells_the_front_end_that_the_application_is_up_to_date() {
+    let shell = build_shell(None, None);
+    let server = ManifestServer::new(&manifest(crate::VERSION));
+    shell
+        .app
+        .manage(tray::ManifestUrl(server.url().to_string()));
+    let notices = Notices::new();
+    notices.listen(&shell.app);
+
+    tray::on_menu_event(shell.app.handle(), the_id_of_the_update());
+
+    let payload = notices
+        .wait(Duration::from_secs(20))
+        .expect("the notice of the check");
+    let message: String = serde_json::from_str(&payload).expect("the notice carries a message");
+    assert_eq!(
+        message, "当前已是最新版本",
+        "the notice tells that nothing is newer"
+    );
+}
+
+/// A click on the entry of the update tells the front end that the check
+/// failed.
+///
+/// The check runs in the background, where a panic is invisible: the notice
+/// would never come and the user would be left without an answer. The
+/// failure has to be told, and the application has to stay alive.
+#[test]
+fn the_click_on_the_update_tells_the_front_end_that_the_check_failed() {
+    let shell = build_shell(None, None);
+    // The server answers with something that is not a manifest.
+    let server = ManifestServer::new("this is not a manifest");
+    shell
+        .app
+        .manage(tray::ManifestUrl(server.url().to_string()));
+    let notices = Notices::new();
+    notices.listen(&shell.app);
+
+    tray::on_menu_event(shell.app.handle(), the_id_of_the_update());
+
+    let payload = notices
+        .wait(Duration::from_secs(20))
+        .expect("the notice of the failed check");
+    let message: String = serde_json::from_str(&payload).expect("the notice carries a message");
+    assert!(
+        message.starts_with("检查更新失败："),
+        "the notice tells that the check failed and names the reason: {message}"
+    );
+    assert!(
+        message.len() > "检查更新失败：".len(),
+        "the notice names the reason of the failure: {message}"
+    );
+}
+
+/// The production part of the tray does not stop the application.
+///
+/// The check of the update runs in the background, where a panic is
+/// invisible; the production part of the file therefore holds no `panic!`,
+/// no `unwrap` and no `expect`.
+#[test]
+fn the_production_part_of_the_tray_does_not_stop_the_application() {
+    let source = include_str!("tray.rs");
+    let production = source
+        .split("#[cfg(test)]")
+        .next()
+        .expect("the production part of the file");
+    for forbidden in ["panic!(", "unwrap(", "expect("] {
+        assert!(
+            !production.contains(forbidden),
+            "the production part of the tray holds no {forbidden}"
+        );
+    }
 }

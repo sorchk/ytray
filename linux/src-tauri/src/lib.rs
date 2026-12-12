@@ -40,7 +40,7 @@ pub fn run() {
             start_the_endpoints(Arc::clone(&state), supervisor);
             let launching =
                 shell::running_instance_count(&shell::list_instances(&state, false)) > 0;
-            if let Err(error) = tray::build_tray(app.handle(), launching, None) {
+            if let Err(error) = tray::build_tray(app.handle(), launching) {
                 // The tray is the way the user reaches the application, so
                 // its absence ends the start; the reason is written to the
                 // log first, so that the failure leaves a trace like the
