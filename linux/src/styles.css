@@ -3,6 +3,9 @@
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
 
+/* linux/dist 是入库产物；不把它当内容源扫描，否则上一次的死工具类会逐次累积 */
+@source not "../dist";
+
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {

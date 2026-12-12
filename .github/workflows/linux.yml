@@ -16,3 +16,19 @@ jobs:
         run: cargo test -p ytray-core --manifest-path linux/Cargo.toml
       - name: Check the desktop shell
         run: cargo check -p ytray-app --manifest-path linux/Cargo.toml
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: linux/package-lock.json
+      - name: Build the front end
+        working-directory: linux
+        run: npm ci && npm run build
+      - name: Build the desktop shell
+        run: cargo build -p ytray-app --manifest-path linux/Cargo.toml
+      - name: Test the desktop shell
+        run: cargo test -p ytray-app --manifest-path linux/Cargo.toml
+      - name: Lint the rust workspace
+        run: cargo clippy --workspace --all-targets --manifest-path linux/Cargo.toml -- -D warnings
+      - name: Check the rust formatting
+        run: cargo fmt --manifest-path linux/Cargo.toml --all -- --check
