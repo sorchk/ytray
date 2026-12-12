@@ -253,10 +253,6 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: linux/package-lock.json
-      - uses: actions/download-artifact@v4
-        with:
-          name: bundled-browser-extension
-          path: ${{ runner.temp }}/browser-extension
       - name: Install the system dependencies
         run: |
           sudo apt-get update

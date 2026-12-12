@@ -11,12 +11,43 @@ export type ProductPlatform = "macos" | "windows";
 interface ReleaseAsset {
   platform?: string;
   architecture?: string;
+  kind?: string;
   url?: string;
 }
 
 interface ReleaseManifest {
   version?: string;
   assets?: ReleaseAsset[];
+}
+
+const ASSET_KEYS: AssetKey[] = [
+  "darwin:arm64",
+  "darwin:amd64",
+  "windows:amd64",
+  "windows:386",
+  "linux:amd64",
+];
+
+// Linux publishes two payloads (AppImage and deb) under the same platform and architecture.
+// The site links the AppImage, so the asset is picked by kind instead of by the order the
+// manifest happens to list the assets in.
+const LINUX_APPIMAGE_KIND = "appimage";
+
+function selectAssetUrls(release: ReleaseManifest): Partial<Record<AssetKey, string>> {
+  const assets: Partial<Record<AssetKey, string>> = {};
+  const selectedKind: Partial<Record<AssetKey, string>> = {};
+  release.assets?.forEach((asset) => {
+    const key = `${asset.platform}:${asset.architecture}` as AssetKey;
+    if (!asset.url?.startsWith("https://aliyun-oss.yaklang.com/ytray/")) return;
+    if (!ASSET_KEYS.includes(key)) return;
+    const kind = asset.kind ?? "";
+    const current = selectedKind[key];
+    if (current === undefined || (kind === LINUX_APPIMAGE_KIND && current !== LINUX_APPIMAGE_KIND)) {
+      assets[key] = asset.url;
+      selectedKind[key] = kind;
+    }
+  });
+  return assets;
 }
 
 interface DownloadState {
@@ -85,18 +116,7 @@ export function DownloadProvider({ children }: { children: React.ReactNode }) {
         return response.json() as Promise<ReleaseManifest>;
       })
       .then((release) => {
-        const assets: Partial<Record<AssetKey, string>> = {};
-        release.assets?.forEach((asset) => {
-          const key = `${asset.platform}:${asset.architecture}` as AssetKey;
-          if (
-            asset.url?.startsWith("https://aliyun-oss.yaklang.com/ytray/") &&
-            ["darwin:arm64", "darwin:amd64", "windows:amd64", "windows:386", "linux:amd64"].includes(key)
-          ) {
-            // Linux publishes two payloads (AppImage and deb) under the same platform and
-            // architecture, so the first matching asset wins and the AppImage is kept.
-            if (!assets[key]) assets[key] = asset.url;
-          }
-        });
+        const assets = selectAssetUrls(release);
         setReleaseState((current) => ({
           ...current,
           version: release.version ? `v${release.version}` : "最新版",
@@ -129,6 +149,11 @@ const labels: Record<AssetKey, string> = {
   "linux:amd64": "下载 Linux 版",
 };
 
+// The Linux desktop build is published with 0.3.6. Until the manifest carries a Linux asset
+// the button must not promise a download it cannot deliver, and it must say when the build
+// becomes available.
+const LINUX_PENDING_LABEL = "Linux 版即将推出（0.3.6 起提供）";
+
 export function SmartDownloadButton({
   compact = false,
   className,
@@ -139,10 +164,8 @@ export function SmartDownloadButton({
   const { assets, recommended } = React.useContext(DownloadContext);
   const key = recommended ?? "darwin:arm64";
   const href = assets[key] ?? siteConfig.latestRelease;
-  // The Linux desktop build is published with 0.3.6. Until the manifest carries a Linux
-  // asset the button must not promise a download it cannot deliver.
   const linuxPending = key === "linux:amd64" && !assets[key];
-  const label = linuxPending ? "Linux 版即将推出" : recommended ? labels[key] : "下载最新版";
+  const label = linuxPending ? LINUX_PENDING_LABEL : recommended ? labels[key] : "下载最新版";
 
   return (
     <Button
