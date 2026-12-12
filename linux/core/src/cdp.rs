@@ -60,30 +60,33 @@ const WEBSOCKET_TIMEOUT: Duration = Duration::from_secs(10);
 const VISIBILITY_EXPRESSION: &str =
     "document.visibilityState === 'visible' ? JSON.stringify({title: document.title, url: location.href}) : ''";
 
-/// The version of the browser behind a debugging port.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BrowserVersionInfo {
-    /// The browser, for example `Chrome/126.0.6478.127`.
-    pub browser: String,
-    /// The version of the protocol, for example `1.3`.
-    pub protocol_version: String,
-    /// The WebSocket of the browser itself.
-    pub web_socket_url: String,
-}
-
 /// A target the browser reports in `/json/list`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetInfo {
-    /// The id of the target.
-    pub id: String,
+    /// The id of the target, `None` when the browser reports none.
+    pub id: Option<String>,
     /// The kind of the target, for example `page` or `worker`.
     pub target_type: String,
     /// The title of the page.
     pub title: String,
     /// The address of the page.
     pub url: String,
-    /// The WebSocket of the target, empty when the target has none.
-    pub web_socket_debugger_url: String,
+    /// The WebSocket of the target, `None` when the target has none.
+    pub web_socket_debugger_url: Option<String>,
+}
+
+/// A protocol error the browser reported.
+///
+/// The macOS implementation hands the message of the CDP error on unchanged
+/// (`darwin/Sources/YTray/ScreenshotService.swift:107-110`): the message of
+/// the browser is the wording of the failure, and only an error without a
+/// message falls back to `CDP 返回错误`. The error carries the message, so
+/// the caller can pick it up instead of parsing a text.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct ProtocolError {
+    /// The message the browser sent, or `CDP 返回错误` when it sent none.
+    pub message: String,
 }
 
 /// The bounds of a single request.
@@ -105,7 +108,13 @@ impl Timeouts {
 }
 
 /// Read the version of the browser behind `port`.
-pub async fn browser_version(port: u16) -> Result<BrowserVersionInfo> {
+///
+/// The whole answer of `/json/version` is handed back, member for member:
+/// the macOS implementation passes the dictionary of the endpoint on
+/// unchanged (`darwin/Sources/YTray/ScreenshotService.swift:81-83`), so every
+/// key of a real Chromium — `User-Agent`, `V8-Version` and the rest — has to
+/// survive the trip.
+pub async fn browser_version(port: u16) -> Result<Value> {
     browser_version_with(port, Timeouts::DEFAULT).await
 }
 
@@ -130,17 +139,13 @@ pub async fn evaluate_detailed(port: u16, expression: &str) -> Result<Value> {
 }
 
 /// [`browser_version`] with bounds the tests choose.
-async fn browser_version_with(port: u16, timeouts: Timeouts) -> Result<BrowserVersionInfo> {
+async fn browser_version_with(port: u16, timeouts: Timeouts) -> Result<Value> {
     check_port(port)?;
     let version = get_json(port, "/json/version", timeouts).await?;
     if !version.is_object() {
         bail!("浏览器调试端点 /json/version 的响应不是对象");
     }
-    Ok(BrowserVersionInfo {
-        browser: member(&version, "Browser"),
-        protocol_version: member(&version, "Protocol-Version"),
-        web_socket_url: member(&version, "webSocketDebuggerUrl"),
-    })
+    Ok(version)
 }
 
 /// [`list_targets`] with bounds the tests choose.
@@ -153,11 +158,11 @@ async fn list_targets_with(port: u16, timeouts: Timeouts) -> Result<Vec<TargetIn
     Ok(targets
         .iter()
         .map(|target| TargetInfo {
-            id: member(target, "id"),
+            id: member_opt(target, "id"),
             target_type: member(target, "type"),
             title: member(target, "title"),
             url: member(target, "url"),
-            web_socket_debugger_url: member(target, "webSocketDebuggerUrl"),
+            web_socket_debugger_url: member_opt(target, "webSocketDebuggerUrl"),
         })
         .collect())
 }
@@ -182,7 +187,12 @@ async fn evaluate_with(
         "returnByValue": true,
         "userGesture": true,
     });
-    let result = send_command(&target.web_socket_debugger_url, params, timeouts).await?;
+    let result = send_command(
+        target.web_socket_debugger_url.as_deref().unwrap_or(""),
+        params,
+        timeouts,
+    )
+    .await?;
     Ok(if detailed {
         result
     } else {
@@ -193,16 +203,17 @@ async fn evaluate_with(
 /// Choose the page the expression runs on.
 ///
 /// The pages that can run JavaScript are the ones of type `page` that carry a
-/// socket. A single one is used as it is; of several the first visible one
+/// socket: the macOS implementation keeps every target whose
+/// `webSocketDebuggerUrl` is not nil
+/// (`darwin/Sources/YTray/ScreenshotService.swift:135-137`), the empty string
+/// included. A single one is used as it is; of several the first visible one
 /// wins, and when none reports itself as visible the first candidate is used,
 /// as in the macOS implementation.
 async fn pick_page_target(port: u16, timeouts: Timeouts) -> Result<TargetInfo> {
     let candidates: Vec<TargetInfo> = list_targets_with(port, timeouts)
         .await?
         .into_iter()
-        .filter(|target| {
-            target.target_type == "page" && !target.web_socket_debugger_url.trim().is_empty()
-        })
+        .filter(|target| target.target_type == "page" && target.web_socket_debugger_url.is_some())
         .collect();
     let Some(first) = candidates.first().cloned() else {
         bail!("找不到可执行 JavaScript 的浏览器标签页");
@@ -211,7 +222,12 @@ async fn pick_page_target(port: u16, timeouts: Timeouts) -> Result<TargetInfo> {
         return Ok(first);
     }
     for target in &candidates {
-        if page_is_visible(&target.web_socket_debugger_url, timeouts).await {
+        if page_is_visible(
+            target.web_socket_debugger_url.as_deref().unwrap_or(""),
+            timeouts,
+        )
+        .await
+        {
             return Ok(target.clone());
         }
     }
@@ -288,22 +304,20 @@ async fn send_command(socket_url: &str, params: Value, timeouts: Timeouts) -> Re
             continue;
         }
         if let Some(error) = answer.get("error") {
-            bail!("CDP 报告了错误：{}", error_message(error));
+            return Err(ProtocolError {
+                message: error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("CDP 返回错误")
+                    .to_string(),
+            }
+            .into());
         }
         return match answer.get("result") {
             Some(result) => Ok(result.clone()),
             None => bail!("CDP 没有返回 JavaScript 执行结果"),
         };
     }
-}
-
-/// The message of a CDP `error` object.
-fn error_message(error: &Value) -> String {
-    error
-        .get("message")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| error.to_string())
 }
 
 /// A member of an answer as a string, empty when it is missing or `null`.
@@ -313,6 +327,16 @@ fn member(value: &Value, key: &str) -> String {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string()
+}
+
+/// A member of an answer as a string, `None` when it is missing or `null`.
+///
+/// The macOS implementation reports the id and the socket of a target as
+/// `null` when the browser leaves them out
+/// (`darwin/Sources/YTray/ScreenshotService.swift:5-11` and
+/// `darwin/Sources/YTray/YTrayMCPService.swift:398-403`).
+fn member_opt(value: &Value, key: &str) -> Option<String> {
+    value.get(key).and_then(Value::as_str).map(str::to_string)
 }
 
 /// Reject everything that is not a TCP port.
@@ -620,6 +644,8 @@ mod tests {
                     "ws://{DEBUG_HOST}:{}/devtools/browser/browser-1",
                     state.port
                 ),
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Chrome/126.0.6478.127",
+                "V8-Version": "12.6.228.13",
             })
             .to_string()
         });
@@ -746,42 +772,47 @@ mod tests {
 
     // ---------------------------------------------------------------- HTTP --
 
-    /// The two version keys are mapped onto their own fields.
+    /// The whole version object is handed back, member for member.
     ///
-    /// The fake answers `Browser` and `Protocol-Version` with *different*
-    /// values, so a client that swaps the fields (the brief of the task did)
-    /// fails here instead of passing by accident.
+    /// The macOS implementation passes the answer of `/json/version` on
+    /// unchanged (`darwin/Sources/YTray/ScreenshotService.swift:81-83`), so
+    /// every key of a real Chromium — `User-Agent`, `V8-Version` and the rest
+    /// — has to survive. A client that keeps three keys of its own loses the
+    /// rest of the answer.
     #[tokio::test]
-    async fn reads_browser_version() {
+    async fn reads_the_whole_version_object() {
         let browser = start_fake_browser(vec![single_page()]).await;
 
-        let info = browser_version(browser.port).await.expect("the version");
+        let version = browser_version(browser.port).await.expect("the version");
 
-        assert_eq!(info.browser, "Chrome/126.0.6478.127");
-        assert_eq!(info.protocol_version, "1.3");
         assert_eq!(
-            info.web_socket_url,
-            format!(
-                "ws://{DEBUG_HOST}:{}/devtools/browser/browser-1",
-                browser.port
-            )
+            version,
+            json!({
+                "Browser": "Chrome/126.0.6478.127",
+                "Protocol-Version": "1.3",
+                "webSocketDebuggerUrl": format!(
+                    "ws://{DEBUG_HOST}:{}/devtools/browser/browser-1",
+                    browser.port
+                ),
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Chrome/126.0.6478.127",
+                "V8-Version": "12.6.228.13",
+            }),
+            "the version object is handed back unchanged"
         );
     }
 
-    /// A version answer without the keys reports empty strings, not a panic.
+    /// A version answer without any key is the empty object, not a panic.
     #[tokio::test]
-    async fn missing_version_keys_are_empty_strings() {
+    async fn a_version_answer_without_keys_is_the_empty_object() {
         let options = FakeOptions {
             version_body: Some("{}".to_string()),
             ..FakeOptions::default()
         };
         let browser = start_fake_browser_with(vec![single_page()], options).await;
 
-        let info = browser_version(browser.port).await.expect("the version");
+        let version = browser_version(browser.port).await.expect("the version");
 
-        assert_eq!(info.browser, "");
-        assert_eq!(info.protocol_version, "");
-        assert_eq!(info.web_socket_url, "");
+        assert_eq!(version, json!({}));
     }
 
     /// A version answer that is not an object is an error.
@@ -820,18 +851,19 @@ mod tests {
         let targets = list_targets(browser.port).await.expect("the targets");
 
         assert_eq!(targets.len(), 2);
-        assert_eq!(targets[0].id, "page-1");
+        assert_eq!(targets[0].id.as_deref(), Some("page-1"));
         assert_eq!(targets[0].target_type, "page");
         assert_eq!(targets[0].title, "title of page-1");
         assert_eq!(targets[0].url, "https://example.test/page-1");
         assert_eq!(
-            targets[0].web_socket_debugger_url,
-            format!("ws://{DEBUG_HOST}:{}/devtools/page/page-1", browser.port)
+            targets[0].web_socket_debugger_url.as_deref(),
+            Some(format!("ws://{DEBUG_HOST}:{}/devtools/page/page-1", browser.port).as_str())
         );
         assert_eq!(targets[1].target_type, "worker");
     }
 
-    /// A target without the optional members reports empty strings.
+    /// A target without the optional members reports empty strings, and no
+    /// id and no socket.
     #[tokio::test]
     async fn missing_target_members_are_empty_strings() {
         let options = FakeOptions {
@@ -845,17 +877,66 @@ mod tests {
         assert_eq!(
             targets[0],
             TargetInfo {
-                id: String::new(),
+                id: None,
                 target_type: "page".to_string(),
                 title: String::new(),
                 url: String::new(),
-                web_socket_debugger_url: String::new(),
+                web_socket_debugger_url: None,
             }
         );
         // A `null` member is a missing member.
-        assert_eq!(targets[1].id, "");
+        assert_eq!(targets[1].id, None);
         assert_eq!(targets[1].target_type, "");
         assert_eq!(targets[1].title, "");
+    }
+
+    /// A target without an id and without a socket has neither of them.
+    ///
+    /// The macOS implementation reads the id and the socket of a target as
+    /// optional members
+    /// (`darwin/Sources/YTray/ScreenshotService.swift:5-11`) and reports them
+    /// as `null`
+    /// (`darwin/Sources/YTray/YTrayMCPService.swift:398-403`); the title and
+    /// the address fall back to the empty string.
+    #[tokio::test]
+    async fn a_target_without_an_id_and_a_socket_has_neither() {
+        let options = FakeOptions {
+            list_body: Some(r#"[{"type":"service_worker"}]"#.to_string()),
+            ..FakeOptions::default()
+        };
+        let browser = start_fake_browser_with(vec![single_page()], options).await;
+
+        let targets = list_targets(browser.port).await.expect("the targets");
+
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].id, None);
+        assert_eq!(targets[0].target_type, "service_worker");
+        assert_eq!(targets[0].title, "");
+        assert_eq!(targets[0].url, "");
+        assert_eq!(targets[0].web_socket_debugger_url, None);
+    }
+
+    /// A page whose socket is the empty string is a candidate.
+    ///
+    /// The macOS implementation keeps every target whose
+    /// `webSocketDebuggerUrl` is not nil
+    /// (`darwin/Sources/YTray/ScreenshotService.swift:135-137`) — the empty
+    /// string is not nil, so the page is a candidate. The socket of the
+    /// candidate is then refused by the check that keeps the connection on
+    /// this machine, and the refusal is the error the caller sees.
+    #[tokio::test]
+    async fn a_page_with_an_empty_socket_is_a_candidate() {
+        let browser =
+            start_fake_browser(vec![page_with("page-with-empty-socket", WsPath::Empty)]).await;
+
+        let error = evaluate(browser.port, "1+1")
+            .await
+            .expect_err("the empty socket cannot be used");
+
+        assert!(
+            error.to_string().contains("页面 socket 不是本机回环地址"),
+            "error: {error}"
+        );
     }
 
     // ----------------------------------------------------------- WebSocket --
@@ -990,12 +1071,15 @@ mod tests {
 
     /// An instance without a page that has a socket is an error, and nothing
     /// is contacted.
+    ///
+    /// A page whose socket is the empty string is a candidate of the macOS
+    /// implementation — it is not nil — and is covered by
+    /// `a_page_with_an_empty_socket_is_a_candidate`.
     #[tokio::test]
     async fn reports_a_missing_page() {
         let browser = start_fake_browser(vec![
             worker(),
             page_with("page-without-socket", WsPath::Missing),
-            page_with("page-with-empty-socket", WsPath::Empty),
         ])
         .await;
 
@@ -1193,6 +1277,26 @@ mod tests {
             error.to_string().contains("渲染进程已经崩溃"),
             "error: {error}"
         );
+    }
+
+    /// A protocol error carries the message of the browser.
+    ///
+    /// The macOS implementation hands the message of the CDP error on
+    /// unchanged (`darwin/Sources/YTray/ScreenshotService.swift:107-110`), so
+    /// the message has to be reachable in the error itself instead of being
+    /// flattened into a wording of the port.
+    #[tokio::test]
+    async fn a_protocol_error_carries_the_message_of_the_browser() {
+        let browser = start_fake_browser(vec![page("page-1", PageMode::Error, "")]).await;
+
+        let error = evaluate(browser.port, "1+1")
+            .await
+            .expect_err("the page reports an error");
+
+        let protocol = error
+            .downcast_ref::<ProtocolError>()
+            .expect("the error is a protocol error");
+        assert_eq!(protocol.message, "渲染进程已经崩溃");
     }
 
     /// An answer without a `result` member is an error.

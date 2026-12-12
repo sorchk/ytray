@@ -441,11 +441,7 @@ impl PageMcpServer {
                 "host": CDP_HOST,
                 "port": instance.debug_port,
                 "http_endpoint": format!("http://{CDP_HOST}:{}", instance.debug_port),
-                "version": {
-                    "Browser": version.browser,
-                    "Protocol-Version": version.protocol_version,
-                    "webSocketDebuggerUrl": version.web_socket_url,
-                },
+                "version": version,
                 "targets": targets,
             },
         }))
@@ -483,9 +479,32 @@ impl PageMcpServer {
         };
         let limit = max_chars.clamp(MIN_MAX_CHARS, MAX_MAX_CHARS);
         let expression = page_expression(limit, include_html);
-        let page = match cdp::evaluate(instance.debug_port, &expression).await {
-            Ok(page) => page,
+        let evaluation = match cdp::evaluate_detailed(instance.debug_port, &expression).await {
+            Ok(evaluation) => evaluation,
             Err(error) => return tool_error(&cdp_message(&error)),
+        };
+        // The exception of the evaluation comes first: a page that threw is
+        // an error, the way the macOS service reports it
+        // (`darwin/Sources/YTray/ScreenshotService.swift:139-141`).
+        if let Some(details) = evaluation
+            .get("exceptionDetails")
+            .filter(|details| details.is_object())
+        {
+            let text = details
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("页面内容读取失败");
+            return tool_error(text);
+        }
+        // The value of the answer has to be an object, the way the macOS
+        // service guards it
+        // (`darwin/Sources/YTray/ScreenshotService.swift:142-145`).
+        let Some(page) = evaluation
+            .get("result")
+            .and_then(|result| result.get("value"))
+            .filter(|page| page.is_object())
+        else {
+            return tool_error("页面没有返回可读取的内容");
         };
         tool_success(json!({"instance_id": instance.id, "page": page}))
     }
@@ -757,14 +776,17 @@ fn status_word(status: InstanceStatus) -> &'static str {
 /// An `instance_id` that is given is checked before the store is asked: a
 /// broken id is refused instead of falling back to the only running
 /// instance, so a script never runs in the wrong browser.
+///
+/// The identifier is not trimmed and it has to be a UUID in the form Swift's
+/// `UUID(uuidString:)` takes, the way the macOS service reads it
+/// (`darwin/Sources/YTray/YTrayMCPService.swift:452-458`).
 fn select_instance(
     store: &InstanceStore,
     arguments: &Map<String, Value>,
 ) -> Result<BrowserInstance, String> {
     match arguments.get("instance_id") {
         Some(Value::String(id)) => {
-            let id = id.trim();
-            if Uuid::parse_str(id).is_err() {
+            if !is_canonical_uuid(id) {
                 return Err(INSTANCE_NOT_FOUND.to_string());
             }
             store
@@ -788,6 +810,25 @@ fn select_instance(
             }
         }
     }
+}
+
+/// Whether the text is a UUID in the form Swift's `UUID(uuidString:)` takes.
+///
+/// The macOS service parses the identifier of an instance with
+/// `UUID(uuidString:)`, which accepts the 8-4-4-4-12 form of 36 characters
+/// and nothing else: the 32 digits without hyphens, the braced form and the
+/// `urn:uuid:` form are refused there
+/// (`darwin/Sources/YTray/YTrayMCPService.swift:452-458`). The parser of the
+/// Rust crate is more generous, so the form is checked here.
+fn is_canonical_uuid(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(index, byte)| match index {
+        8 | 13 | 18 | 23 => *byte == b'-',
+        _ => byte.is_ascii_hexdigit(),
+    })
 }
 
 /// The expression that reads the page of an instance.
@@ -814,16 +855,20 @@ fn page_expression(limit: i64, include_html: bool) -> String {
 
 /// The message of a failure of the debugging interface.
 ///
-/// The four wordings of the macOS service are kept; a failure that has no
-/// macOS wording is reported in English, with the failure of the debugging
-/// interface as the context.
+/// The four wordings of the macOS service are kept; a protocol error is
+/// reported with the message the browser sent, the way the macOS service does
+/// (`darwin/Sources/YTray/ScreenshotService.swift:107-110`), and a failure
+/// that has no macOS wording is reported in English, with the failure of the
+/// debugging interface as the context.
 fn cdp_message(error: &anyhow::Error) -> String {
+    for cause in error.chain() {
+        if let Some(protocol) = cause.downcast_ref::<cdp::ProtocolError>() {
+            return protocol.message.clone();
+        }
+    }
     let text = error.to_string();
     if text.contains("找不到可执行 JavaScript 的浏览器标签页") {
         return "找不到可执行 JavaScript 的浏览器标签页".to_string();
-    }
-    if text.contains("CDP 报告了错误") {
-        return "CDP 返回错误".to_string();
     }
     if text.contains("CDP 没有返回 JavaScript 执行结果") {
         return "CDP 没有返回 JavaScript 执行结果".to_string();
@@ -1020,12 +1065,52 @@ mod tests {
         })
     }
 
+    /// The answer the socket of the fake browser gives to a command.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum SocketAnswer {
+        /// The value of the page, as a healthy browser answers it.
+        Page,
+        /// A protocol error that carries this message.
+        Error(String),
+        /// A protocol error without a message.
+        ErrorWithoutMessage,
+        /// A result whose exception details carry this text.
+        Exception(String),
+        /// A result whose exception details carry no text.
+        ExceptionWithoutText,
+        /// A result whose value is missing.
+        WithoutValue,
+    }
+
+    /// The parts of the fake browser a test may bend.
+    #[derive(Debug, Clone)]
+    struct FakeOptions {
+        /// The body of `/json/version`.
+        version_body: Option<String>,
+        /// The body of `/json/list`.
+        list_body: Option<String>,
+        /// The answer of the socket of the page.
+        answer: SocketAnswer,
+    }
+
+    impl Default for FakeOptions {
+        fn default() -> Self {
+            Self {
+                version_body: None,
+                list_body: None,
+                answer: SocketAnswer::Page,
+            }
+        }
+    }
+
     /// The state the handlers of the fake browser share.
     struct FakeState {
         /// The port the fake browser listens on.
         port: u16,
         /// The commands the fake browser received.
         received: Mutex<Vec<Value>>,
+        /// The parts of the fake a test may bend.
+        options: FakeOptions,
     }
 
     /// A fake browser: the HTTP endpoint plus the socket of its page.
@@ -1063,6 +1148,11 @@ mod tests {
 
     /// Start a fake browser that serves one page.
     async fn start_fake_browser() -> FakeBrowser {
+        start_fake_browser_with(FakeOptions::default()).await
+    }
+
+    /// Start a fake browser whose answers the test may bend.
+    async fn start_fake_browser_with(options: FakeOptions) -> FakeBrowser {
         let listener = tokio::net::TcpListener::bind((CDP_HOST, 0))
             .await
             .expect("the fake browser must be able to listen");
@@ -1073,6 +1163,7 @@ mod tests {
         let state = Arc::new(FakeState {
             port,
             received: Mutex::new(Vec::new()),
+            options,
         });
         let app = Router::new()
             .route("/json/version", get(version_handler))
@@ -1087,33 +1178,39 @@ mod tests {
 
     /// `GET /json/version`.
     async fn version_handler(State(state): State<Arc<FakeState>>) -> impl IntoResponse {
-        let body = json!({
-            "Browser": "Chrome/126.0.6478.127",
-            "Protocol-Version": "1.3",
-            "webSocketDebuggerUrl": format!(
-                "ws://{CDP_HOST}:{}/devtools/browser/browser-1",
-                state.port
-            ),
-        })
-        .to_string();
+        let body = state.options.version_body.clone().unwrap_or_else(|| {
+            json!({
+                "Browser": "Chrome/126.0.6478.127",
+                "Protocol-Version": "1.3",
+                "webSocketDebuggerUrl": format!(
+                    "ws://{CDP_HOST}:{}/devtools/browser/browser-1",
+                    state.port
+                ),
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Chrome/126.0.6478.127",
+                "V8-Version": "12.6.228.13",
+            })
+            .to_string()
+        });
         (StatusCode::OK, body)
     }
 
     /// `GET /json/list`.
     async fn list_handler(State(state): State<Arc<FakeState>>) -> impl IntoResponse {
-        let body = json!([
-            {
-                "id": "page-1",
-                "type": "page",
-                "title": "Example Domain",
-                "url": "https://example.test/",
-                "webSocketDebuggerUrl": format!(
-                    "ws://{CDP_HOST}:{}/devtools/page/page-1",
-                    state.port
-                ),
-            }
-        ])
-        .to_string();
+        let body = state.options.list_body.clone().unwrap_or_else(|| {
+            json!([
+                {
+                    "id": "page-1",
+                    "type": "page",
+                    "title": "Example Domain",
+                    "url": "https://example.test/",
+                    "webSocketDebuggerUrl": format!(
+                        "ws://{CDP_HOST}:{}/devtools/page/page-1",
+                        state.port
+                    ),
+                }
+            ])
+            .to_string()
+        });
         (StatusCode::OK, body)
     }
 
@@ -1141,10 +1238,38 @@ mod tests {
                 .unwrap_or_else(|error| error.into_inner())
                 .push(command.clone());
             let id = command.get("id").cloned().unwrap_or(Value::Null);
-            let answer = json!({
-                "id": id,
-                "result": {"result": {"type": "object", "value": page_value()}},
-            });
+            let answer = match &state.options.answer {
+                SocketAnswer::Page => json!({
+                    "id": id,
+                    "result": {"result": {"type": "object", "value": page_value()}},
+                }),
+                SocketAnswer::Error(message) => json!({
+                    "id": id,
+                    "error": {"code": -32000, "message": message},
+                }),
+                SocketAnswer::ErrorWithoutMessage => json!({
+                    "id": id,
+                    "error": {"code": -32000},
+                }),
+                SocketAnswer::Exception(text) => json!({
+                    "id": id,
+                    "result": {
+                        "result": {"type": "object", "subtype": "error"},
+                        "exceptionDetails": {"text": text},
+                    },
+                }),
+                SocketAnswer::ExceptionWithoutText => json!({
+                    "id": id,
+                    "result": {
+                        "result": {"type": "object", "subtype": "error"},
+                        "exceptionDetails": {"exception": {"class": "TypeError"}},
+                    },
+                }),
+                SocketAnswer::WithoutValue => json!({
+                    "id": id,
+                    "result": {"result": {"type": "string"}},
+                }),
+            };
             if socket
                 .send(WsMessage::Text(answer.to_string().into()))
                 .await
@@ -2341,6 +2466,8 @@ mod tests {
                     "ws://127.0.0.1:{}/devtools/browser/browser-1",
                     browser.port
                 ),
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Chrome/126.0.6478.127",
+                "V8-Version": "12.6.228.13",
             })
         );
         assert!(
@@ -2353,6 +2480,120 @@ mod tests {
         assert_eq!(targets[0]["type"], json!("page"));
         assert!(targets[0]["websocket_debugger_url"].is_string());
         assert_eq!(result["structuredContent"]["instance"]["id"], json!(id));
+    }
+
+    /// A target without an id and without a socket is reported with `null`.
+    ///
+    /// The macOS service hands the optional members of a target on as they
+    /// are — `null` when the browser leaves them out
+    /// (`darwin/Sources/YTray/YTrayMCPService.swift:398-403`) — and falls
+    /// back to the empty string for the title and the address
+    /// (`darwin/Sources/YTray/ScreenshotService.swift:5-11`).
+    #[tokio::test]
+    async fn get_cdp_info_reports_null_for_a_target_without_an_id_and_a_socket() {
+        let options = FakeOptions {
+            list_body: Some(r#"[{"type":"service_worker"}]"#.to_string()),
+            ..FakeOptions::default()
+        };
+        let browser = start_fake_browser_with(options).await;
+        let id = uuid();
+        let harness = harness_with(vec![running_instance(&id, browser.port)]);
+
+        let result = tool_call(&harness, "get_cdp_info", json!({})).await;
+
+        assert_eq!(result["isError"], json!(false));
+        let targets = result["structuredContent"]["cdp"]["targets"]
+            .as_array()
+            .expect("the targets");
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0]["id"], json!(null));
+        assert_eq!(targets[0]["type"], json!("service_worker"));
+        assert_eq!(targets[0]["title"], json!(""));
+        assert_eq!(targets[0]["url"], json!(""));
+        assert_eq!(targets[0]["websocket_debugger_url"], json!(null));
+    }
+
+    /// The version is the whole answer of `/json/version`.
+    ///
+    /// The macOS service hands the dictionary of the debugging endpoint on
+    /// unchanged (`darwin/Sources/YTray/YTrayMCPService.swift:395` and
+    /// `darwin/Sources/YTray/ScreenshotService.swift:81-83`), so a key the
+    /// client never heard of — `User-Agent`, `V8-Version` and the rest of a
+    /// real Chromium — has to be part of the answer. A client that rebuilds
+    /// three keys of its own loses the rest.
+    #[tokio::test]
+    async fn get_cdp_info_reports_the_whole_version_object() {
+        let browser = start_fake_browser().await;
+        let id = uuid();
+        let harness = harness_with(vec![running_instance(&id, browser.port)]);
+        let result = tool_call(&harness, "get_cdp_info", json!({})).await;
+        assert_eq!(result["isError"], json!(false));
+        let version = result["structuredContent"]["cdp"]["version"].clone();
+        assert_eq!(
+            version,
+            json!({
+                "Browser": "Chrome/126.0.6478.127",
+                "Protocol-Version": "1.3",
+                "webSocketDebuggerUrl": format!(
+                    "ws://127.0.0.1:{}/devtools/browser/browser-1",
+                    browser.port
+                ),
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Chrome/126.0.6478.127",
+                "V8-Version": "12.6.228.13",
+            }),
+            "the version object is the whole answer of the endpoint"
+        );
+    }
+
+    /// The message of a protocol error is the message of the browser.
+    ///
+    /// The macOS service hands the message of the CDP error on unchanged
+    /// (`darwin/Sources/YTray/ScreenshotService.swift:107-110`), so the tool
+    /// reports it word for word — without a prefix of its own.
+    #[tokio::test]
+    async fn a_protocol_error_is_reported_with_the_message_of_the_browser() {
+        let options = FakeOptions {
+            answer: SocketAnswer::Error("Cannot find context with specified id".to_string()),
+            ..FakeOptions::default()
+        };
+        let browser = start_fake_browser_with(options).await;
+        let id = uuid();
+        let harness = harness_with(vec![running_instance(&id, browser.port)]);
+        let result = tool_call(
+            &harness,
+            "evaluate_javascript",
+            json!({"expression": "1+1"}),
+        )
+        .await;
+        assert_eq!(result["isError"], json!(true));
+        assert_eq!(
+            result["structuredContent"],
+            json!({"error": "Cannot find context with specified id"})
+        );
+    }
+
+    /// A protocol error without a message is reported with the wording of the
+    /// macOS service.
+    #[tokio::test]
+    async fn a_protocol_error_without_a_message_is_reported_with_the_fallback() {
+        let options = FakeOptions {
+            answer: SocketAnswer::ErrorWithoutMessage,
+            ..FakeOptions::default()
+        };
+        let browser = start_fake_browser_with(options).await;
+        let id = uuid();
+        let harness = harness_with(vec![running_instance(&id, browser.port)]);
+        let result = tool_call(
+            &harness,
+            "evaluate_javascript",
+            json!({"expression": "1+1"}),
+        )
+        .await;
+        assert_eq!(result["isError"], json!(true));
+        assert_eq!(
+            result["structuredContent"],
+            json!({"error": "CDP 返回错误"})
+        );
     }
 
     #[tokio::test]
@@ -2412,6 +2653,77 @@ mod tests {
         assert!(expression.contains("html.length > limit"), "{expression}");
     }
 
+    /// A page that throws is an error, not an empty page.
+    ///
+    /// The macOS implementation reads the exception of the evaluation and
+    /// reports its text
+    /// (`darwin/Sources/YTray/ScreenshotService.swift:139-141`); a page that
+    /// throws must not look like a page without content.
+    #[tokio::test]
+    async fn get_page_content_reports_the_exception_of_the_page() {
+        let browser = start_fake_browser_with(FakeOptions {
+            answer: SocketAnswer::Exception("Uncaught TypeError".to_string()),
+            ..FakeOptions::default()
+        })
+        .await;
+        let id = uuid();
+        let harness = harness_with(vec![running_instance(&id, browser.port)]);
+
+        let result = tool_call(&harness, "get_page_content", json!({})).await;
+
+        assert_eq!(result["isError"], json!(true));
+        assert_eq!(
+            result["structuredContent"],
+            json!({"error": "Uncaught TypeError"})
+        );
+    }
+
+    /// An exception without a text has the wording of the macOS service.
+    ///
+    /// The macOS implementation falls back to `页面内容读取失败`
+    /// (`darwin/Sources/YTray/ScreenshotService.swift:140`).
+    #[tokio::test]
+    async fn get_page_content_reports_the_fallback_of_an_exception_without_a_text() {
+        let browser = start_fake_browser_with(FakeOptions {
+            answer: SocketAnswer::ExceptionWithoutText,
+            ..FakeOptions::default()
+        })
+        .await;
+        let id = uuid();
+        let harness = harness_with(vec![running_instance(&id, browser.port)]);
+
+        let result = tool_call(&harness, "get_page_content", json!({})).await;
+
+        assert_eq!(result["isError"], json!(true));
+        assert_eq!(
+            result["structuredContent"],
+            json!({"error": "页面内容读取失败"})
+        );
+    }
+
+    /// A page that answers without a readable value is an error.
+    ///
+    /// The macOS implementation refuses an answer whose value is no object
+    /// (`darwin/Sources/YTray/ScreenshotService.swift:142-145`).
+    #[tokio::test]
+    async fn get_page_content_reports_a_page_without_readable_content() {
+        let browser = start_fake_browser_with(FakeOptions {
+            answer: SocketAnswer::WithoutValue,
+            ..FakeOptions::default()
+        })
+        .await;
+        let id = uuid();
+        let harness = harness_with(vec![running_instance(&id, browser.port)]);
+
+        let result = tool_call(&harness, "get_page_content", json!({})).await;
+
+        assert_eq!(result["isError"], json!(true));
+        assert_eq!(
+            result["structuredContent"],
+            json!({"error": "页面没有返回可读取的内容"})
+        );
+    }
+
     #[tokio::test]
     async fn an_invalid_instance_id_is_refused_instead_of_using_the_only_running_instance() {
         let browser = start_fake_browser().await;
@@ -2445,6 +2757,92 @@ mod tests {
             message_of(&result),
             serde_json::to_string_pretty(&json!({"error": INSTANCE_NOT_FOUND})).unwrap_or_default()
         );
+    }
+
+    /// An instance id with blanks around it is refused.
+    ///
+    /// The macOS service does not trim the value: `UUID(uuidString:)` fails on
+    /// `" <uuid> "` and the tool reports that the instance is unknown
+    /// (`darwin/Sources/YTray/YTrayMCPService.swift:452-458`).
+    #[tokio::test]
+    async fn an_instance_id_with_blanks_around_it_is_refused() {
+        let browser = start_fake_browser().await;
+        let id = uuid();
+        let harness = harness_with(vec![running_instance(&id, browser.port)]);
+        let result = tool_call(
+            &harness,
+            "get_page_content",
+            json!({"instance_id": format!(" {id} ")}),
+        )
+        .await;
+        assert_eq!(result["isError"], json!(true));
+        assert_eq!(
+            result["structuredContent"],
+            json!({"error": INSTANCE_NOT_FOUND})
+        );
+    }
+
+    /// An instance id without the hyphens is refused.
+    ///
+    /// Swift's `UUID(uuidString:)` only takes the 8-4-4-4-12 form; the 32
+    /// digits without hyphens are refused there, and the port has to refuse
+    /// them as well — even when an instance carries that very spelling.
+    #[tokio::test]
+    async fn an_instance_id_without_hyphens_is_refused() {
+        let browser = start_fake_browser().await;
+        let id = uuid().replace('-', "");
+        let harness = harness_with(vec![running_instance(&id, browser.port)]);
+        let result = tool_call(&harness, "get_page_content", json!({"instance_id": id})).await;
+        assert_eq!(result["isError"], json!(true));
+        assert_eq!(
+            result["structuredContent"],
+            json!({"error": INSTANCE_NOT_FOUND})
+        );
+    }
+
+    /// An instance id in braces is refused.
+    #[tokio::test]
+    async fn an_instance_id_in_braces_is_refused() {
+        let browser = start_fake_browser().await;
+        let id = format!("{{{}}}", uuid());
+        let harness = harness_with(vec![running_instance(&id, browser.port)]);
+        let result = tool_call(&harness, "get_page_content", json!({"instance_id": id})).await;
+        assert_eq!(result["isError"], json!(true));
+        assert_eq!(
+            result["structuredContent"],
+            json!({"error": INSTANCE_NOT_FOUND})
+        );
+    }
+
+    /// An instance id in upper case names the instance.
+    ///
+    /// Swift's `UUID(uuidString:)` takes the hex digits in either case, and
+    /// the comparison of the identifiers is about the value, not about the
+    /// spelling.
+    #[tokio::test]
+    async fn an_upper_case_instance_id_names_the_instance() {
+        let browser = start_fake_browser().await;
+        let id = uuid();
+        let harness = harness_with(vec![running_instance(&id, browser.port)]);
+        let result = tool_call(
+            &harness,
+            "get_page_content",
+            json!({"instance_id": id.to_uppercase()}),
+        )
+        .await;
+        assert_eq!(result["isError"], json!(false));
+        assert_eq!(result["structuredContent"]["instance_id"], json!(id));
+    }
+
+    /// An instance id in the standard form names the instance.
+    #[tokio::test]
+    async fn a_lower_case_instance_id_names_the_instance() {
+        let browser = start_fake_browser().await;
+        let id = uuid();
+        let harness = harness_with(vec![running_instance(&id, browser.port)]);
+        let result = tool_call(&harness, "get_page_content", json!({"instance_id": id})).await;
+        assert_eq!(result["isError"], json!(false));
+        assert_eq!(result["structuredContent"]["instance_id"], json!(id));
     }
 
     #[tokio::test]
