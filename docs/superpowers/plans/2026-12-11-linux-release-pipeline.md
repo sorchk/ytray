@@ -356,3 +356,86 @@ Expected: PASS。
 git add README.md site/src/components/site/downloads.tsx site/src/lib/site.ts linux/README.md CHANGELOG.md script/test-release-index.sh
 git commit -m "docs: document linux downloads and platform requirements"
 ```
+
+---
+
+## 控制器修订附录（2026-12-12，执行阶段）
+
+执行时以 `.superpowers/sdd/2026-12-11-linux-release-pipeline/task-N-brief.md` 为准；本附录记录与原文的差异。
+
+### 全局
+
+- **Linux 资产只有 amd64**：镜像站（`https://aliyun-oss.yaklang.com/browsers/chrome/manifest.json`）
+  只提供 `os:"linux", arch:"x64"` 条目 → `linux:arm64` 一律不存在。
+  因此 Task 2 的校验放宽成"必须包含 `linux:amd64:appimage`"、Task 3 只签 amd64 的两个资产。
+- **`EXPECTED_PLATFORMS` 的语义**（Task 5）：默认 `darwin windows` → 期望 4 个资产（**与改动前完全一致**）；
+  带 `linux` → 期望 6 个；平台集合必须**精确相等**（漏 linux、多出未知平台都要红）。
+  `script/verify-release-cdn.sh:82` 原本硬编码 `.assets | length == 4`，这是 Task 5 必须改的那一处。
+
+### Task 1
+
+- 资产名：`.AppImage`（**大写 A**）与 `.deb`；`platform/architecture/kind` 三元组为
+  `linux:amd64:appimage`、`linux:amd64:deb`。
+- 追加要求：版本号正则校验（与 `script/prepare-release-index.sh` 的 `VERSION_RE` **逐字一致**），
+  防版本号里的 `../` 造成路径穿越。
+
+### Task 2
+
+- 追加要求：**`linux` 平台的架构只允许 `amd64`**（`all(.assets[]; .platform != "linux" or .architecture == "amd64")`）。
+- 索引拼接、不可变槽位、降级拒绝、幂等重发的逻辑**一行不动**。
+
+### Task 3
+
+- 签名对象是**payload 的原始字节**（与客户端 `linux/core/src/update.rs` 的 `verify_asset_signature` 同语义），
+  公钥用仓库的 `resources/updates/ed25519-public-key.txt`（core 用 `include_str!` 嵌同一把）。
+- 签名写回 `manifest.json` 的 `signature` 键，写回格式必须与 `prepare-release-assets.py` 一致
+  （`json.dumps(manifest, indent=2, ensure_ascii=False) + '\n'`）。
+- macOS/Windows 的 4 个 appcast XML **文件名与内容逐字不变**。
+
+### Task 4
+
+- **必须把 `prepare` job 的 `needs` 从 `[version, macos, windows]` 改成 `[version, macos, windows, linux]`**，
+  否则 `prepare` 阶段 `script/prepare-release-assets.py` 会 `raise ValueError('Missing payload: ...')`。
+- `.github/workflows/linux.yml` **由阶段一 Task 15e 负责**（本任务只读、不许碰）。
+- `release.yml` 的 `linux` job 用 `runs-on: ubuntu-24.04`（Tauri 2 需要 `webkit2gtk-4.1`）。
+
+### Task 5
+
+- 脚本对外的**命令行契约不变**（仍是 `<version> <dist-dir> <index-dir>`）；
+  为了能单测，把清单校验抽成可单独调用的函数。
+
+### Task 6
+
+- `CHANGELOG.md` 追加的位置是 **`## 0.3.6` 段**（当前未发布版本，顶部那个没有日期的段落），
+  **不新建版本号**。
+- `site/src/components/site/downloads.tsx`：manifest 里 linux 有 appimage 与 deb 两个资产但
+  `platform:architecture` 相同 → 资产 URL 选取改为**按 `kind` 确定性选**：
+  linux 的 `linux:amd64` **优先取 `kind === "appimage"`** 的资产，没有 appimage 时才退回其它 kind
+  （**不依赖 manifest 里的排列顺序**；不改变 macOS/Windows 行为，它们每个 key 只有一个资产）。
+- `productPlatformFor()` 对 Linux 返回 `null`（产品页只有 macos/windows 两种形态）。
+- npm 的 `--prefix` 两种位置都可用：`npm --prefix linux run tauri build` 与
+  `npm run tauri build --prefix linux` 等价（npm 11.x 实测：`npm run <script> --prefix <dir>`
+  同样把 prefix 解析为全局配置）。
+  **更正**：本附录初版曾判定"原文的 `npm run tauri build --prefix linux` 是错的"，该判定不成立。
+
+### 最终整体审查的收口裁定（2026-12-12）
+
+阶段二整体验收（0 Critical / 2 Major / 4 Minor）后，控制器裁定如下（**实现落在 `eb00dff`**）：
+
+- **Major 1（CI 死动作）**：`release.yml` 的 `linux` job 原本下载 `bundled-browser-extension` artifact 却从未使用
+  （Linux 前端/壳/`tauri.conf.json` 搜 `bundled-extension|yakit-browser-agent` 零命中）。
+  **裁定：删掉那一步**，并**不**去实现"Linux 内置插件"（新功能，不在本次范围）；
+  同时在 `linux/README.md` §9 新增第 23 条如实披露：
+  **Linux 安装包不内置 Yakit Browser Agent**（macOS/Windows 的安装包内置），
+  Linux 上插件由用户自行安装并经 Yak 引擎扩展通道 `ws://127.0.0.1:64333/extension` 工作，
+  实例可挂载解包扩展目录（core 已支持）。
+- **Major 2（CHANGELOG 误导）**：`## 0.3.6` 段的"安装包内置 Yakit Browser Agent 0.2.26"限定为
+  **"Windows 与 macOS"**；不新建版本号、不动其它版本段落。
+- **Minor（官网选资产）**：见上 Task 6，改为按 `kind` 确定性选 AppImage。
+- **Minor（官网按钮）**：无 Linux 资产时文案补时间口径 → "Linux 版即将推出（0.3.6 起提供）"。
+- **明确不做**：`script/verify-release-cdn.sh` 不复核 `signature`（职责是 CDN 完整性，签名由客户端 core 验签，属既定分工）。
+
+**仍未被证明**（发布前必须在真实环境补做）：ubuntu-24.04 上 Tauri 真能产出 AppImage｜deb 依赖声明与真实桌面启动｜
+真实 `ossutil` 上传与 immutable 冲突检测｜**真实签名私钥与仓库公钥是否配对**（仓库只有公钥）｜
+真实 CDN 是否接受 6 资产的 `latest.json`（线上仍是 0.3.5 / 4 资产）｜阶段一与阶段二的 CI 工作流**从未真实执行过**｜
+Linux 应用内更新链路走不通（core 已实现校验/验签/下载/原子替换，**应用侧尚未接线**）。
