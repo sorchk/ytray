@@ -435,7 +435,15 @@ git commit -m "docs: document linux downloads and platform requirements"
 - **Minor（官网按钮）**：无 Linux 资产时文案补时间口径 → "Linux 版即将推出（0.3.6 起提供）"。
 - **明确不做**：`script/verify-release-cdn.sh` 不复核 `signature`（职责是 CDN 完整性，签名由客户端 core 验签，属既定分工）。
 
-**仍未被证明**（发布前必须在真实环境补做）：ubuntu-24.04 上 Tauri 真能产出 AppImage｜deb 依赖声明与真实桌面启动｜
-真实 `ossutil` 上传与 immutable 冲突检测｜**真实签名私钥与仓库公钥是否配对**（仓库只有公钥）｜
-真实 CDN 是否接受 6 资产的 `latest.json`（线上仍是 0.3.5 / 4 资产）｜阶段一与阶段二的 CI 工作流**从未真实执行过**｜
-Linux 应用内更新链路走不通（core 已实现校验/验签/下载/原子替换，**应用侧尚未接线**）。
+**已被真实环境证明**（2026-12-12，PR `sorchk/ytray#1`，分支 `feature/linux-desktop`）：
+`.github/workflows/linux.yml` **首次真实执行即全绿**（ubuntu-24.04，5m15s）——core 测试、桌面壳 `cargo check`、前端构建、
+桌面壳构建与测试、`clippy`、`rustfmt` 全部通过；`package` job 产出**真实产物**：
+`YTray-0.3.6-linux-amd64.AppImage`（85 MB，ELF）与 `YTray-0.3.6-linux-amd64.deb`（7 MB，
+`Architecture: amd64`，`Depends: libayatana-appindicator3-1, libwebkit2gtk-4.1-0, libgtk-3-0`）。
+Windows 工作流同时通过；macOS 工作流随后通过。
+
+**仍未被证明**（发布前必须在真实环境补做）：`release.yml` 的 `linux` job **仍未真实执行**（需打 tag 或手动触发，
+会真的往 OSS/CDN 发布）｜真实 `ossutil` 上传与 immutable 冲突检测｜**真实签名私钥与仓库公钥是否配对**（仓库只有公钥）｜
+真实 CDN 是否接受 6 资产的 `latest.json`（线上仍是 0.3.5 / 4 资产）｜AppImage/deb 在**真实桌面会话**里能否启动
+（本机是 aarch64，无法执行 amd64 产物）｜Linux 应用内更新链路走不通（core 已实现校验/验签/下载/原子替换，
+**应用侧尚未接线**）。

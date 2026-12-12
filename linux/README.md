@@ -292,6 +292,8 @@ curl -s http://127.0.0.1:51373/mcp \
 10. **macOS / Windows 的契约测试用例本机从未编译过**（本机没有 Swift / .NET 环境）。
     它们会随各自 CI 的首次运行而执行，可能需要小幅修正（Swift `JSONSerialization` 的
     规范化细节、C# `JToken` 的重载选择）。
+    ——**2026-12-12 更新**：PR `sorchk/ytray#1` 触发了两端的首次真实 CI 运行，
+    **macOS 与 Windows 工作流均一次通过**，无需修正。
 
 ### 9.2 平台与构建
 
@@ -344,13 +346,13 @@ curl -s http://127.0.0.1:51373/mcp \
 
 | # | 验收项 | 验证级别 | 说明 |
 | --- | --- | --- | --- |
-| 1 | 安装 AppImage 并启动、托盘图标可见 | **CI 自动测试** | 打包在 CI（`ubuntu-24.04`）里跑；本机没有 `webkit2gtk-4.1` 也没有 sudo，GNOME 托盘还需人工确认 |
+| 1 | 安装 AppImage 并启动、托盘图标可见 | **CI 自动测试** | 打包在 CI（`ubuntu-24.04`）里跑；**2026-12-12 已实跑通过**，产出 `YTray-0.3.6-linux-amd64.AppImage` 与 `YTray-0.3.6-linux-amd64.deb`（deb 依赖 `libayatana-appindicator3-1`、`libwebkit2gtk-4.1-0`、`libgtk-3-0`）；**启动与托盘图标仍需人工确认**（CI 无桌面会话，本机是 aarch64 无法执行 amd64 产物） |
 | 2 | 发现 / 安装运行时 | **本机自动测试（部分）** | 运行时的**发现**逻辑在 `cargo test` 层有覆盖；**安装**依赖网络镜像，CI 里可选跑；界面上的安装入口本期没有（见 9.1 第 5 条） |
 | 3 | 新建实例、独立 profile 与端口、代理生效、插件加载、可聚焦可停止并保留历史 | **本机自动测试（部分）** | core 层有测试；真机启停需要浏览器二进制与图形环境，需人工 |
 | 4 | `curl` 两个 MCP 端点 | **本机自动测试（部分）** | core 层有本地测试服务器用例（`initialize` / `ping` / `tools/list` / `tools/call`、Host/Origin 校验、Bearer 鉴权）；对**运行中实例**的真机 curl 需要先启动实例，需人工 |
 | 5 | 开机自启 | **本机自动测试（部分）** | core 层覆盖条目落盘、文件权限与三态；桌面环境实际行为（重启后托盘自动出现）需人工 |
 | 6 | 检查更新并完成 AppImage 自更新 | **本机自动测试（部分）** | core 层覆盖清单校验、Ed25519 验签、SHA-256 校验与替换（验签或校验失败必须中止并保留旧版本）；端到端**需要两个前提**：应用侧接线下载/替换（**当前尚未接线**）+ 0.3.6 发布后线上清单含 Linux 资产与签名 |
-| 7 | 三端 MCP 契约测试通过 | **CI 自动测试** | Linux 侧契约测试在 `cargo test -p ytray-core --test mcp_contract` 中；macOS / Windows 的用例随各自 CI 首次运行（见 9.1 第 9、10 条） |
+| 7 | 三端 MCP 契约测试通过 | **CI 自动测试** | Linux 侧契约测试在 `cargo test -p ytray-core --test mcp_contract` 中；macOS / Windows 的用例随各自 CI 首次运行（见 9.1 第 9、10 条）——**2026-12-12 三端工作流均已真实运行并通过** |
 
 ---
 
