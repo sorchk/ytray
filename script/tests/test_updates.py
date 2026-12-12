@@ -2,11 +2,14 @@ import base64
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -120,6 +123,87 @@ class Updates(unittest.TestCase):
                 signer.generate(directory, key.read_text(), base64.b64encode(bytes(32)).decode())
             self.assertEqual(str(raised.exception),
                              'CI update signing key does not match the embedded public key')
+
+    def openssl_verify_shim(self, directory, pattern):
+        """Build a PATH shim that makes `openssl pkeyutl -verify` fail for one payload only.
+
+        The shim forwards every other openssl call to the real binary, so the
+        mac/windows signing flow keeps working and only the verification of the
+        selected payload (matched by `pattern`) is forced to exit non-zero.
+        """
+        real_openssl = shutil.which('openssl')
+        self.assertIsNotNone(real_openssl, 'openssl is required by the release signing tests')
+        shim_dir = directory / 'openssl-shim'
+        shim_dir.mkdir()
+        shim = shim_dir / 'openssl'
+        shim.write_text(
+            '#!/bin/sh\n'
+            'verify=0\n'
+            'match=0\n'
+            'for arg in "$@"; do\n'
+            '  case "$arg" in\n'
+            '    -verify) verify=1 ;;\n'
+            f'    *{pattern}*) match=1 ;;\n'
+            '  esac\n'
+            'done\n'
+            'if [ "$verify" = 1 ] && [ "$match" = 1 ]; then\n'
+            '  echo "openssl shim: forced verification failure" >&2\n'
+            '  exit 1\n'
+            'fi\n'
+            f'exec "{real_openssl}" "$@"\n')
+        shim.chmod(0o755)
+        return shim_dir
+
+    def test_linux_signing_aborts_when_the_signature_self_check_fails(self):
+        """The immediate `openssl pkeyutl -verify` self check must fail loudly.
+
+        Without it a broken signature would be written into manifest.json and
+        shipped, so this test pins that a failing self check aborts the run and
+        leaves manifest.json byte for byte untouched.
+        """
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            key, public = self.release_fixture(directory)
+            signer = module('sign-appcasts.py')
+            before = (directory / 'manifest.json').read_bytes()
+            shim_dir = self.openssl_verify_shim(directory, 'linux-amd64')
+            path = f'{shim_dir}{os.pathsep}{os.environ["PATH"]}'
+            with mock.patch.dict(os.environ, {'PATH': path}):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    signer.generate(directory, key.read_text(), public)
+            # No unverifiable signature may reach the manifest.
+            self.assertEqual((directory / 'manifest.json').read_bytes(), before)
+            for asset in json.loads(before.decode())['assets']:
+                self.assertNotIn('signature', asset)
+
+    def test_linux_signing_rejects_an_asset_outside_the_release_directory(self):
+        """A linux asset pointing outside the release directory must be refused.
+
+        The manifest entry is otherwise consistent (same sha256, same size), so
+        only the path traversal guard can refuse it. The production message is
+        shared with the tamper cases and stays unchanged.
+        """
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            directory = root / 'release'
+            directory.mkdir()
+            key, public = self.release_fixture(directory)
+            signer = module('sign-appcasts.py')
+            manifest = json.loads((directory / 'manifest.json').read_text())
+            asset = next(a for a in manifest['assets']
+                         if a['platform'] == 'linux' and a['kind'] == 'appimage')
+            outside = root / 'escape.bin'
+            outside.write_bytes(b'payload outside of the release directory')
+            asset['filename'] = '../escape.bin'
+            asset['sha256'] = hashlib.sha256(outside.read_bytes()).hexdigest()
+            asset['size'] = outside.stat().st_size
+            (directory / 'manifest.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + '\n')
+            before = (directory / 'manifest.json').read_bytes()
+            with self.assertRaises(ValueError) as raised:
+                signer.generate(directory, key.read_text(), public)
+            self.assertIn('payload', str(raised.exception).lower())
+            # The manifest is not rewritten with a signature of a foreign file.
+            self.assertEqual((directory / 'manifest.json').read_bytes(), before)
 
     def test_prepare_includes_linux_assets(self):
         with tempfile.TemporaryDirectory() as temp:
