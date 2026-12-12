@@ -23,8 +23,16 @@ tauri-build = { version = "2", features = [] }
 # `tray-icon` brings the tray icon of the system tray, `image-png` the
 # `Image::from_bytes` that reads the icon of the application.
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
+# The update check of the tray needs the client of the core; the version and
+# the features are the ones of the core, so that both use the same crate.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
 ytray-core = { path = "../core" }
+
+[dev-dependencies]
+# `test` gives the mock runtime and the IPC helper of the contract tests.
+tauri = { version = "2", features = ["test"] }
+tempfile = "3"

@@ -5065,10 +5065,12 @@ name = "ytray-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
+ "tempfile",
  "tokio",
  "ytray-core",
 ]

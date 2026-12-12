@@ -205,9 +205,13 @@ pub fn autostart_state(state: State<'_, Arc<AppState>>) -> Result<&'static str, 
 }
 
 /// Start the application with the desktop session, or stop doing so.
+///
+/// The command is written for every runtime of Tauri and not only for the
+/// one of the real shell, so that the contract tests can drive it over the
+/// mock runtime.
 #[tauri::command]
-pub fn set_autostart(
-    app: AppHandle,
+pub fn set_autostart<R: tauri::Runtime>(
+    app: AppHandle<R>,
     state: State<'_, Arc<AppState>>,
     enabled: bool,
 ) -> Result<&'static str, String> {
@@ -242,7 +246,7 @@ fn autostart_name(state: AutostartState) -> &'static str {
 /// real binary otherwise. `shell::current_executable` reads `/proc/self/exe`,
 /// which is the unpacked path of an AppImage and changes with every start,
 /// so it is only the fallback.
-fn executable_path(app: &AppHandle) -> PathBuf {
+fn executable_path<R: tauri::Runtime>(app: &AppHandle<R>) -> PathBuf {
     match tauri::process::current_binary(&app.env()) {
         Ok(path) => path,
         Err(_) => shell::current_executable(),
