@@ -83,6 +83,8 @@ sudo dnf install -y gnome-shell-extension-appindicator
 
 ## 5. 安装
 
+安装包的获取方式见 [5.3 获取安装包](#53-获取安装包)。
+
 ### 5.1 AppImage（推荐，支持应用内更新）
 
 ```bash
@@ -100,6 +102,32 @@ sudo apt-get install -y ./YTray-<version>-linux-amd64.deb
 
 > **deb 安装不提供应用内更新。** 自更新只面向 AppImage；deb 安装的用户请通过系统包管理器
 > （apt / dnf）升级。
+
+### 5.3 获取安装包
+
+Linux 桌面版提供两种安装包，文件名里的 `<version>` 为版本号（例如 `0.3.6`）：
+
+| 安装包 | 文件名 |
+| --- | --- |
+| AppImage（推荐，支持应用内更新） | `YTray-<version>-linux-amd64.AppImage` |
+| deb（由系统包管理器安装） | `YTray-<version>-linux-amd64.deb` |
+
+获取入口：
+
+* [GitHub Releases](https://github.com/yaklang/ytray/releases/latest) —— 版本号、发布说明与全部资产；
+* [发布清单 latest.json](https://aliyun-oss.yaklang.com/ytray/latest.json) —— 机器可读的版本与资产索引，
+  每个资产同时给出文件大小与 SHA-256；
+* [Yaklang OSS 版本目录](https://aliyun-oss.yaklang.com/ytray/releases.json) —— 历史版本列表。
+
+下载后按上面的命令安装即可：
+
+```bash
+# AppImage
+chmod +x YTray-<version>-linux-amd64.AppImage && ./YTray-<version>-linux-amd64.AppImage
+
+# deb
+sudo apt install ./YTray-<version>-linux-amd64.deb
+```
 
 ---
 

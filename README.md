@@ -97,6 +97,19 @@ macOS 小组件提供“电脑控制”开关和“MCP 复制”入口。AI 可�
 | macOS 14+ | Intel / amd64 | `YTray-<version>-darwin-amd64.dmg` |
 | Windows 10/11 | x64 / amd64 | `YTray-<version>-windows-amd64-setup.exe` |
 | Windows 10/11 | x86 / 386 | `YTray-<version>-windows-386-setup.exe` |
+| Linux | x64 / amd64 | `YTray-<version>-linux-amd64.AppImage`、`YTray-<version>-linux-amd64.deb` |
+
+Linux 桌面版提供 AppImage 与 deb 两种安装包，下载入口与其它平台一致：[GitHub Releases](https://github.com/yaklang/ytray/releases/latest) 与 [发布清单](https://aliyun-oss.yaklang.com/ytray/latest.json)。安装方式：
+
+```bash
+# AppImage：免安装，支持应用内更新
+chmod +x YTray-<version>-linux-amd64.AppImage && ./YTray-<version>-linux-amd64.AppImage
+
+# deb：由系统包管理器安装
+sudo apt install ./YTray-<version>-linux-amd64.deb
+```
+
+Linux 版提供与 macOS/Windows 相同的浏览器实例管理能力，并同时提供实例端 `http://127.0.0.1:19222/mcp` 与页面端 `http://127.0.0.1:51373/mcp` 两个 MCP 端点（页面端目前只有 Linux 与 macOS 提供）；当前仅发布 x86_64 版本。详见 [Linux 使用说明](linux/README.md)。
 
 Windows on ARM 当前可以通过系统兼容层运行 x64 版；项目暂未发布原生 Windows ARM64 安装包。
 

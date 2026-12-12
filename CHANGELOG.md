@@ -3,6 +3,7 @@
 ## 0.3.6
 
 - Linux 桌面版阶段一交付：新增与界面解耦的 `ytray-core` 核心 crate 与 Tauri 桌面壳，提供实例端 `http://127.0.0.1:19222/mcp` 与页面端 `http://127.0.0.1:51373/mcp` 两个 MCP 端点，并与 macOS、Windows 共用同一份工具契约文件，配套 React 前端与 CI 流水线；目前仅支持 x86_64，托管运行时安装未暴露为界面命令，实时代理凭据不可在界面修改，代理连通性检测与「自动连接 Yakit」未实现，应用内更新需等阶段二的 Linux 资产与签名落地。
+- 新增 Linux 桌面版（AppImage 与 deb），提供浏览器实例管理、免配置 HTTP 代理与 MCP 端点。
 - Windows 和 macOS 提供 Memfit 所需的本机接口，可查询 YTray 状态、启动浏览器实例及管理 MCP 服务。
 - Windows Browser Use 支持任务标签组、后台操作、观察者红框及人工接管。支持操作同源嵌入页，并在提交后核对接口响应和结果页中的记录。
 - 安装包内置 Yakit Browser Agent 0.2.26。

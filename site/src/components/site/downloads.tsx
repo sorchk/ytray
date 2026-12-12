@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { siteConfig } from "@/lib/site";
 
-type AssetKey = "darwin:arm64" | "darwin:amd64" | "windows:amd64" | "windows:386";
+type AssetKey = "darwin:arm64" | "darwin:amd64" | "windows:amd64" | "windows:386" | "linux:amd64";
 export type ProductPlatform = "macos" | "windows";
 
 interface ReleaseAsset {
@@ -39,10 +39,14 @@ function detectPlatform(): DetectedPlatform {
   const platform = `${navigator.userAgent} ${navigator.platform}`.toLowerCase();
   if (platform.includes("win")) return "windows:amd64";
   if (platform.includes("mac")) return "darwin:arm64";
+  if (platform.includes("linux")) return "linux:amd64";
   return "other";
 }
 
-function productPlatformFor(asset: AssetKey | null): ProductPlatform {
+function productPlatformFor(asset: AssetKey | null): ProductPlatform | null {
+  // The product pages only have macOS and Windows variants. Linux ships the same feature set
+  // but has no product page of its own yet, so it must not borrow the macOS one.
+  if (asset?.startsWith("linux:")) return null;
   return asset?.startsWith("windows:") ? "windows" : "macos";
 }
 
@@ -83,9 +87,11 @@ export function DownloadProvider({ children }: { children: React.ReactNode }) {
           const key = `${asset.platform}:${asset.architecture}` as AssetKey;
           if (
             asset.url?.startsWith("https://aliyun-oss.yaklang.com/ytray/") &&
-            ["darwin:arm64", "darwin:amd64", "windows:amd64", "windows:386"].includes(key)
+            ["darwin:arm64", "darwin:amd64", "windows:amd64", "windows:386", "linux:amd64"].includes(key)
           ) {
-            assets[key] = asset.url;
+            // Linux publishes two payloads (AppImage and deb) under the same platform and
+            // architecture, so the first matching asset wins and the AppImage is kept.
+            if (!assets[key]) assets[key] = asset.url;
           }
         });
         setReleaseState((current) => ({
@@ -117,6 +123,7 @@ const labels: Record<AssetKey, string> = {
   "darwin:amd64": "下载 Intel Mac 版",
   "windows:amd64": "下载 Windows x64",
   "windows:386": "下载 Windows x86",
+  "linux:amd64": "下载 Linux 版",
 };
 
 export function SmartDownloadButton({
