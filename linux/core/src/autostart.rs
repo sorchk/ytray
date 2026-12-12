@@ -406,6 +406,69 @@ mod tests {
     }
 
     #[test]
+    fn an_existing_private_directory_is_made_readable() {
+        let tmp = tempfile::tempdir().expect("temporary directory");
+        // The directory of the entry already exists, but only its owner may
+        // read it: the desktop session would not find the entry in it.
+        let directory = tmp.path().join("autostart");
+        fs::create_dir(&directory).expect("create the autostart directory");
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
+            .expect("make the autostart directory private");
+        let paths = AppPaths::resolve(Some(tmp.path()), None, tmp.path());
+        let executable = Path::new("/opt/ytray/ytray");
+
+        set_autostart(&paths, true, executable).expect("enable autostart");
+
+        assert_eq!(
+            mode_of(&directory),
+            0o755,
+            "the existing directory must be made readable by the desktop session"
+        );
+        assert_eq!(
+            mode_of(&paths.autostart_file),
+            0o644,
+            "the entry must be readable by the desktop session"
+        );
+        assert_eq!(
+            fs::read_to_string(&paths.autostart_file).expect("read the entry"),
+            desktop_entry_contents(executable)
+        );
+    }
+
+    #[test]
+    fn a_blocked_path_reports_the_state_as_unavailable() {
+        let tmp = tempfile::tempdir().expect("temporary directory");
+        // A file where the configuration home belongs: the directory of the
+        // entry can never be reached, so the state is unknown.
+        let blocker = tmp.path().join("blocker");
+        fs::write(&blocker, b"not a directory").expect("write the blocking file");
+        let paths = AppPaths::resolve(Some(&blocker), None, tmp.path());
+
+        assert_eq!(autostart_state(&paths), AutostartState::Unavailable);
+        assert!(
+            !paths.autostart_file.exists(),
+            "no entry may exist behind the blocking file"
+        );
+    }
+
+    #[test]
+    fn an_unwritable_directory_is_detected_by_the_probe() {
+        // /proc/self is not a regular filesystem: a file cannot be created in
+        // it, whoever the user is, so the probe has to report it as
+        // unwritable.
+        assert!(
+            !directory_is_writable(Path::new("/proc/self")),
+            "the probe must reject a directory that cannot be written in"
+        );
+        // A temporary directory is writable, as the control case.
+        let tmp = tempfile::tempdir().expect("temporary directory");
+        assert!(
+            directory_is_writable(tmp.path()),
+            "the probe must accept a writable directory"
+        );
+    }
+
+    #[test]
     fn the_executable_of_a_relative_path_is_never_written() {
         let (_tmp, paths) = temporary_paths();
         let executable: PathBuf = PathBuf::from("ytray");
