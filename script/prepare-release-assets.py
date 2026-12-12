@@ -1,23 +1,44 @@
 #!/usr/bin/env python3
-"""Prepare all four verified payloads and the backwards-compatible release catalog."""
+"""Prepare all verified payloads and the backwards-compatible release catalog."""
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from version import build_number
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# The version grammar is the one used by script/prepare-release-index.sh (VERSION_RE).
+# It keeps a hostile version such as '../../etc/passwd' out of every path we build.
+VERSION_RE = re.compile(r'^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z][0-9A-Za-z.-]*)?$')
+
+ASSETS: list[tuple[str, str, str]] = [
+    ('darwin', 'arm64', 'dmg'),
+    ('darwin', 'amd64', 'dmg'),
+    ('windows', 'amd64', 'setup'),
+    ('windows', '386', 'setup'),
+    ('linux', 'amd64', 'appimage'),
+    ('linux', 'amd64', 'deb'),
+]
+
+FILENAMES = {
+    'dmg': 'YTray-{version}-{platform}-{architecture}.dmg',
+    'setup': 'YTray-{version}-{platform}-{architecture}-setup.exe',
+    'appimage': 'YTray-{version}-{platform}-{architecture}.AppImage',
+    'deb': 'YTray-{version}-{platform}-{architecture}.deb',
+}
+
 
 def prepare(directory, version, commit, notes, plugin_version):
+    if not VERSION_RE.fullmatch(version):
+        raise ValueError(f'Invalid version: {version}')
     directory = Path(directory)
     assets, sums = [], []
-    for platform, architecture, kind in [('darwin', 'arm64', 'dmg'), ('darwin', 'amd64', 'dmg'),
-                                         ('windows', 'amd64', 'setup'), ('windows', '386', 'setup')]:
-        suffix = 'dmg' if kind == 'dmg' else 'setup.exe'
-        filename = f'YTray-{version}-{platform}-{architecture}.{suffix}' if kind == 'dmg' else f'YTray-{version}-{platform}-{architecture}-{suffix}'
+    for platform, architecture, kind in ASSETS:
+        filename = FILENAMES[kind].format(version=version, platform=platform, architecture=architecture)
         path = directory / filename
         if not path.is_file() or path.stat().st_size <= 0:
             raise ValueError(f'Missing payload: {filename}')
