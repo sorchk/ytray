@@ -17,9 +17,12 @@ use ytray_core::autostart::AutostartState;
 use ytray_core::diagnostics::DiagnosticEntry;
 use ytray_core::instances::BrowserInstance;
 use ytray_core::manager::OpenRequest;
+use ytray_core::mcp_supervisor::McpSupervisor;
 use ytray_core::runtime::discovery::{BrowserKind, BrowserRuntime, RuntimeSource};
 use ytray_core::settings::LaunchSettings;
 use ytray_core::shell::{self, AppState};
+
+use crate::EndpointPorts;
 
 /// A browser the host can start, in the shape the front end reads.
 ///
@@ -190,12 +193,31 @@ pub fn get_settings(state: State<'_, Arc<AppState>>) -> Result<Value, String> {
 }
 
 /// Store the settings.
+///
+/// The setting of the MCP auto start reaches the endpoints while the
+/// application runs: when the user turns the setting on, the endpoints
+/// start, and when the user turns it off, they are closed. The command
+/// reads the setting that is stored before it writes the new one, so that
+/// only a change starts or stops the endpoints.
 #[tauri::command]
-pub fn save_settings(
+pub async fn save_settings(
     state: State<'_, Arc<AppState>>,
+    supervisor: State<'_, Arc<McpSupervisor>>,
+    ports: State<'_, EndpointPorts>,
     settings: LaunchSettings,
 ) -> Result<(), String> {
-    shell::save_settings(state.inner(), &settings).map_err(|error| error.to_string())
+    let before = shell::get_settings(state.inner()).map_err(|error| error.to_string())?;
+    shell::save_settings(state.inner(), &settings).map_err(|error| error.to_string())?;
+    if settings.mcp_auto_start != before.mcp_auto_start {
+        crate::apply_auto_start(
+            Arc::clone(state.inner()),
+            Arc::clone(supervisor.inner()),
+            settings.mcp_auto_start,
+            *ports.inner(),
+        )
+        .await;
+    }
+    Ok(())
 }
 
 /// Whether the application starts with the desktop session.
