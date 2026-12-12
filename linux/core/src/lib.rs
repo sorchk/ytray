@@ -18,6 +18,7 @@ pub mod process;
 pub mod runtime;
 pub mod settings;
 pub mod shell;
+pub mod update;
 
 #[cfg(test)]
 mod tests {
