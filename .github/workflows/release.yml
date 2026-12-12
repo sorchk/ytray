@@ -235,9 +235,69 @@ jobs:
             windows/artifacts/${{ matrix.arch }}/plugin-windows-${{ matrix.arch }}.json
           if-no-files-found: error
 
+  linux:
+    name: Linux amd64 packages
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      # Tauri writes the bundle into the target directory of the cargo
+      # workspace. The directory is pinned here, so the packaging step below
+      # always finds the bundle, no matter where cargo decides to build.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/linux/src-tauri/target
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: linux/package-lock.json
+      - uses: actions/download-artifact@v4
+        with:
+          name: bundled-browser-extension
+          path: ${{ runner.temp }}/browser-extension
+      - name: Install the system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf build-essential curl wget file
+          # The desktop shell needs the X11 helper and the TLS headers, and the
+          # AppImage tooling of Tauri runs an AppImage itself, which needs the
+          # FUSE runtime. Ubuntu 24.04 ships it as libfuse2t64, the older
+          # releases call it libfuse2.
+          sudo apt-get install -y libxdo-dev libssl-dev pkg-config
+          sudo apt-get install -y libfuse2t64 || sudo apt-get install -y libfuse2
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Install the front end dependencies
+        run: npm --prefix linux ci
+      - name: Build the app image and the deb
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm --prefix linux run tauri build -- --bundles appimage,deb \
+            --config '{"version":"${{ needs.version.outputs.version }}"}'
+          bash script/package-linux.sh --bundle-dir linux/src-tauri/target/release/bundle \
+            --version '${{ needs.version.outputs.version }}' --arch amd64 --out-dir dist
+      - name: Verify the release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ needs.version.outputs.version }}"
+          test -s "dist/YTray-$version-linux-amd64.AppImage"
+          test -s "dist/YTray-$version-linux-amd64.deb"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-amd64
+          path: |
+            dist/YTray-*-linux-amd64.AppImage
+            dist/YTray-*-linux-amd64.deb
+          if-no-files-found: error
+
   prepare:
     name: Prepare signed update feeds
-    needs: [version, macos, windows]
+    needs: [version, macos, windows, linux]
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
