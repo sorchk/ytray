@@ -97,9 +97,9 @@ macOS 小组件提供“电脑控制”开关和“MCP 复制”入口。AI 可�
 | macOS 14+ | Intel / amd64 | `YTray-<version>-darwin-amd64.dmg` |
 | Windows 10/11 | x64 / amd64 | `YTray-<version>-windows-amd64-setup.exe` |
 | Windows 10/11 | x86 / 386 | `YTray-<version>-windows-386-setup.exe` |
-| Linux | x64 / amd64 | `YTray-<version>-linux-amd64.AppImage`、`YTray-<version>-linux-amd64.deb` |
+| Linux | x64 / amd64 | `YTray-<version>-linux-amd64.AppImage`、`YTray-<version>-linux-amd64.deb`（自 0.3.6 发布起提供） |
 
-Linux 桌面版提供 AppImage 与 deb 两种安装包，下载入口与其它平台一致：[GitHub Releases](https://github.com/yaklang/ytray/releases/latest) 与 [发布清单](https://aliyun-oss.yaklang.com/ytray/latest.json)。安装方式：
+Linux 桌面版（AppImage 与 deb）**随 0.3.6 发布起提供**，发布后可在 [GitHub Releases](https://github.com/yaklang/ytray/releases/latest) 与 [发布清单](https://aliyun-oss.yaklang.com/ytray/latest.json) 获取，下载入口与其它平台一致。在 0.3.6 发布之前，官网下载区与发布清单里还没有 Linux 资产。发布后的安装方式：
 
 ```bash
 # AppImage：免安装，支持应用内更新
@@ -115,7 +115,7 @@ Windows on ARM 当前可以通过系统兼容层运行 x64 版；项目暂未发
 
 安装版会通过 OSS `latest.json` 自动检查 YTray 自身更新。Windows 下载对应架构的官方 Setup，校验大小和 SHA-256 后静默安装并重新启动；macOS 下载对应架构的官方 DMG，校验大小、SHA-256、Bundle ID、版本与开发者签名后替换当前 `.app`，失败时恢复旧版本。写入 `/Applications` 时仍会显示 macOS 的系统管理员授权窗口。
 
-两端均可从「设置 → YTray 更新」安装，更新后保留配置、实例和浏览器运行时。 [更新与发布说明](docs/UPDATES.md)
+三端均可从「设置 → YTray 更新」安装，更新后保留配置、实例和浏览器运行时。Linux 有一处差异：deb 由系统包管理器接管、不含应用内更新，AppImage 支持应用内更新；Linux 的应用内更新需等 0.3.6 发布后线上清单含 Linux 资产才可用。 [更新与发布说明](docs/UPDATES.md)
 
 Release CI 支持 Developer ID hardened runtime 签名，并在 Apple 账号凭据齐全时分别公证、装订 `.app` 与 DMG；Windows 也支持与 CapTray 相同的 Azure 代码签名凭据。若仓库没有配置相应 secrets，流程会明确降级为临时签名或未签名安装包。此时若 Gatekeeper 阻止首次打开，请在 Finder 中右键 YTray，选择“打开”，并确认只从本仓库 Release 或上述 OSS 路径下载。
 

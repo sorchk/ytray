@@ -22,10 +22,15 @@ Linux 端与 macOS / Windows 端共享同一份 MCP 工具契约文件 `contract
 **阶段划分**
 
 * **阶段一（本阶段，已交付）**：Rust 核心 + 两个 MCP 端点 + Tauri 壳 + React 前端 + CI 流水线。
-* **阶段二（尚未交付）**：发布流水线与签名（OSS `latest.json` 收录 Linux 资产、
-  AppImage 资产签名、应用内更新的端到端可用）。阶段一里应用内更新的**核心逻辑**
-  （清单校验、Ed25519 验签、SHA-256 校验、原子替换）已实现并有自动测试，但线上清单
-  还没有 Linux 资产，所以真正下载安装一个更新暂时不可用。详见「已知限制」。
+* **阶段二（已实现，待 0.3.6 首次发布）**：发布流水线与签名（OSS `latest.json` 收录 Linux 资产、
+  AppImage 资产签名、应用内更新的端到端可用）的**代码已全部合入仓库** ——
+  `script/prepare-release-assets.py` 与 `script/prepare-release-index.sh` 已产出并校验 Linux 的
+  AppImage 与 deb 条目，`script/sign-appcasts.py` 已给 Linux 资产写 Ed25519 签名，
+  `script/verify-release-cdn.sh` 已把 `linux` 纳入期望平台，`.github/workflows/release.yml`
+  已有 `linux` job。阶段一里应用内更新的**核心逻辑**
+  （清单校验、Ed25519 验签、SHA-256 校验、原子替换）已实现并有自动测试。官方安装包要等
+  0.3.6 发布后才会出现在官网与 OSS 清单；在此之前线上清单还没有 Linux 资产，
+  所以真正下载安装一个更新暂时不可用。详见「已知限制」。
 
 ---
 
@@ -112,12 +117,17 @@ Linux 桌面版提供两种安装包，文件名里的 `<version>` 为版本号�
 | AppImage（推荐，支持应用内更新） | `YTray-<version>-linux-amd64.AppImage` |
 | deb（由系统包管理器安装） | `YTray-<version>-linux-amd64.deb` |
 
-获取入口：
+**官方安装包自 0.3.6 发布起提供**；在 0.3.6 发布之前，下面的清单与版本索引里还没有 Linux 资产。
 
-* [GitHub Releases](https://github.com/yaklang/ytray/releases/latest) —— 版本号、发布说明与全部资产；
-* [发布清单 latest.json](https://aliyun-oss.yaklang.com/ytray/latest.json) —— 机器可读的版本与资产索引，
-  每个资产同时给出文件大小与 SHA-256；
-* [Yaklang OSS 版本目录](https://aliyun-oss.yaklang.com/ytray/releases.json) —— 历史版本列表。
+获取入口（三者分工不同）：
+
+* [GitHub Releases](https://github.com/yaklang/ytray/releases/latest) —— 面向人的入口：版本号、
+  发布说明与全部资产；
+* [发布清单 latest.json](https://aliyun-oss.yaklang.com/ytray/latest.json) —— **当前发布版本**的
+  机器可读索引：版本号与每个资产的下载地址、文件大小、SHA-256，应用内更新读的就是它；
+* [Yaklang OSS 版本索引 releases.json](https://aliyun-oss.yaklang.com/ytray/releases.json) ——
+  **全部历史版本**的机器可读索引（根 README 也在用它）：逐个版本给出发布时间与该版本的资产清单，
+  用于回溯旧版本；当前版本的资产地址以 `latest.json` 为准。
 
 下载后按上面的命令安装即可：
 
@@ -244,8 +254,8 @@ curl -s http://127.0.0.1:51373/mcp \
 
 ## 9. 已知限制
 
-下面每一条都是当前代码的**真实行为**，不是待办清单。标了「阶段二」的条目在发布流水线
-落地前不会改变。
+下面每一条都是当前代码的**真实行为**，不是待办清单。标了「阶段二」的条目在 **0.3.6 发布
+（线上 `latest.json` 出现 Linux 资产）**前不会改变。
 
 ### 9.1 语义与行为
 
@@ -292,17 +302,25 @@ curl -s http://127.0.0.1:51373/mcp \
 16. **`~/.npm` 在本机是只读的**，前端构建需要
     `export npm_config_cache="$PWD/../.npm-cache"`。
 
-### 9.3 阶段二（发布流水线）尚未做的事
+### 9.3 发布流水线（阶段二）的现状
 
-17. 仓库的 `latest.json` 清单**还没有 Linux 资产**（阶段一不产出对外的安装包索引）。
-18. `prepare-release-assets.py` / `sign-appcasts.py` **尚未支持 Linux 资产**，也没有给
-    清单里的资产写 `signature` 字段 → **Linux 的应用内更新在阶段二落地前不可用**。
-19. `verify-release-cdn.sh` **还没有 Linux 的期望平台**。
+17. 线上 `latest.json` 在 0.3.6 发布前**还没有 Linux 资产** —— 发布流水线已能产出并校验
+    Linux 的 AppImage/deb 条目（`script/prepare-release-assets.py`、`script/prepare-release-index.sh`），
+    发布后生效。
+18. `prepare-release-assets.py` / `sign-appcasts.py` **已支持** Linux 资产并写 `signature` 字段 →
+    **Linux 的应用内更新在 0.3.6 发布后**可用。
+19. `verify-release-cdn.sh` **已把 `linux` 纳入期望平台**（`SUPPORTED_PLATFORMS`，
+    发布流水线以 `EXPECTED_PLATFORMS` 传入）。
 
 ### 9.4 其它
 
 20. **「自动连接 Yakit」未实现。** Linux 端没有 macOS / Windows 的 Yakit 集成，
     该开关在 Linux 上被禁用。
+
+### 9.5 发布与获取
+
+21. **官方 Linux 安装包（AppImage / deb）自 0.3.6 发布起提供**；在此之前，
+    官网下载区与 OSS `latest.json` 里没有 Linux 资产。
 
 ---
 
@@ -317,7 +335,7 @@ curl -s http://127.0.0.1:51373/mcp \
 | 3 | 新建实例、独立 profile 与端口、代理生效、插件加载、可聚焦可停止并保留历史 | **本机自动测试（部分）** | core 层有测试；真机启停需要浏览器二进制与图形环境，需人工 |
 | 4 | `curl` 两个 MCP 端点 | **本机自动测试（部分）** | core 层有本地测试服务器用例（`initialize` / `ping` / `tools/list` / `tools/call`、Host/Origin 校验、Bearer 鉴权）；对**运行中实例**的真机 curl 需要先启动实例，需人工 |
 | 5 | 开机自启 | **本机自动测试（部分）** | core 层覆盖条目落盘、文件权限与三态；桌面环境实际行为（重启后托盘自动出现）需人工 |
-| 6 | 检查更新并完成 AppImage 自更新 | **本机自动测试（部分）** | core 层覆盖清单校验、Ed25519 验签、SHA-256 校验与替换（验签或校验失败必须中止并保留旧版本）；端到端需要线上清单含 Linux 资产 → **阶段二才可** |
+| 6 | 检查更新并完成 AppImage 自更新 | **本机自动测试（部分）** | core 层覆盖清单校验、Ed25519 验签、SHA-256 校验与替换（验签或校验失败必须中止并保留旧版本）；端到端需要线上清单含 Linux 资产 → **0.3.6 发布后**才可 |
 | 7 | 三端 MCP 契约测试通过 | **CI 自动测试** | Linux 侧契约测试在 `cargo test -p ytray-core --test mcp_contract` 中；macOS / Windows 的用例随各自 CI 首次运行（见 9.1 第 9、10 条） |
 
 ---

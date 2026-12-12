@@ -39,6 +39,9 @@ function detectPlatform(): DetectedPlatform {
   const platform = `${navigator.userAgent} ${navigator.platform}`.toLowerCase();
   if (platform.includes("win")) return "windows:amd64";
   if (platform.includes("mac")) return "darwin:arm64";
+  // Android user agents mention "Linux" and "arm", so they must be excluded before the
+  // Linux branch or they would be served the Linux desktop build.
+  if (platform.includes("android")) return "other";
   if (platform.includes("linux")) return "linux:amd64";
   return "other";
 }
@@ -136,6 +139,10 @@ export function SmartDownloadButton({
   const { assets, recommended } = React.useContext(DownloadContext);
   const key = recommended ?? "darwin:arm64";
   const href = assets[key] ?? siteConfig.latestRelease;
+  // The Linux desktop build is published with 0.3.6. Until the manifest carries a Linux
+  // asset the button must not promise a download it cannot deliver.
+  const linuxPending = key === "linux:amd64" && !assets[key];
+  const label = linuxPending ? "Linux 版即将推出" : recommended ? labels[key] : "下载最新版";
 
   return (
     <Button
@@ -147,7 +154,7 @@ export function SmartDownloadButton({
         className,
       )}
     >
-      <a href={href}>{recommended ? labels[key] : "下载最新版"}</a>
+      <a href={href}>{label}</a>
     </Button>
   );
 }
