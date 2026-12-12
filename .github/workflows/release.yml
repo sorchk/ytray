@@ -352,6 +352,7 @@ jobs:
       OSS_BUCKET: yaklang
       OSS_ENDPOINT: oss-accelerate.aliyuncs.com
       PUBLIC_BASE_URL: https://aliyun-oss.yaklang.com/ytray
+      EXPECTED_PLATFORMS: darwin windows linux
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
