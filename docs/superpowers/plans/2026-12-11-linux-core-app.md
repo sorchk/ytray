@@ -1115,84 +1115,90 @@ git commit -m "test: pin the shared mcp tool contract across platforms"
 
 ---
 
-### Task 13: Tauri 桌面壳（命令、状态、托盘、自启、Native Messaging 宿主）
+### Task 13: Tauri 桌面壳（命令、状态、托盘、自启、MCP 端点监管）
+
+> **控制器修订（2026-12-12，最终版）**：本任务被拆成 **13a-1 / 13a-2 / 13a-3 / 13a-4** 四个子任务执行，
+> 权威指令分别是 `.superpowers/sdd/2026-12-11-linux-core-app/task-13a-{1,2,3,4}-brief.md`，
+> **与本节原文冲突时以子任务指令为准**。三处偏差：
+> ① **自启动 API 是同步的**（原文的 `.await` 是笔误）；
+> ② **`Exec=` 必须带双引号**（desktop entry 规范要求保留字符用引号包住）；
+> ③ 桌面条目内容固定为：`[Desktop Entry]` / `Type=Application` / `Name=YTray` /
+>    `Comment=YTray browser manager` / `Exec="<绝对路径>"` / `Terminal=false` /
+>    `X-GNOME-Autostart-enabled=true`。
+>
+> **拆分理由**：**所有可测逻辑必须落在 `ytray-core`**（Tauri 壳只能胶水），
+> 而且 13a-4 需要在本机 `cargo check -p ytray-app` —— 控制器已在 worktree 里准备好
+> 无 root 的 webkit2gtk-4.1 / gtk-3 / ayatana-appindicator3 头文件前缀（`.aptdeps/`），
+> 因此 13a-4 **本机就能编译验证**，不再只依赖 CI。
+>
+> **作废项**：原计划的 `linux/core/src/native_messaging.rs`（Yak 引擎 native messaging 桥）
+> **已作废**。证据：扩展在 Linux 上根本不调用原生宿主
+> （`browser-extension/src/features/engine-bridge/native-engine.ts:16` 对非 mac/win 直接返回空），
+> Linux 扩展走的是 Yak 引擎自己提供的 WebSocket 端点 `ws://127.0.0.1:64333/extension`
+> （`browser-extension/src/platform/storage/state.ts:39`，宿主名 `com.yaklang.browser_agent`），
+> 与 YTray 无关；引擎的 hint JSON 落盘目录由**引擎**决定，本仓库没有引擎代码，
+> 照抄 macOS 的 `/tmp/yak-be-<euid>` 或 Windows 的 `StatePersistence` 都是凭空猜测。
+> 作废说明见 `.superpowers/sdd/2026-12-11-linux-core-app/task-13a-2-DROP-NOTE.md`。
 
 **Files:**
-- Create: `linux/src-tauri/Cargo.toml`
-- Create: `linux/src-tauri/build.rs`
-- Create: `linux/src-tauri/tauri.conf.json`
-- Create: `linux/src-tauri/capabilities/default.json`
-- Create: `linux/src-tauri/src/main.rs`
-- Create: `linux/src-tauri/src/state.rs`
-- Create: `linux/src-tauri/src/commands.rs`
-- Create: `linux/src-tauri/src/tray.rs`
-- Create: `linux/src-tauri/src/autostart.rs`
-- Create: `linux/src-tauri/src/native_host.rs`
-- Modify: `linux/core/src/lib.rs`（新增 `pub mod autostart;`）
+- Create: `linux/core/src/autostart.rs`（13a-1：XDG 自启动条目管理）
+- Create: `linux/core/src/shell.rs`（13a-2：AppState + 命令 + 托盘模型 + 诊断读取）
+- Modify: `linux/core/src/diagnostics.rs`（13a-2：只新增 `DiagnosticEntry` 与 `recent_entries`）
+- Create: `linux/core/src/mcp_supervisor.rs`（13a-3：两个 MCP 端点的启动/停止/状态）
+- Create: `linux/src-tauri/Cargo.toml` / `build.rs` / `tauri.conf.json` / `capabilities/default.json`（13a-4）
+- Create: `linux/src-tauri/src/main.rs` / `lib.rs` / `commands.rs` / `tray.rs`（13a-4）
+- Create: `linux/src-tauri/icons/*.png` / `linux/dist/index.html`（13a-4）
+- Modify: `linux/core/src/lib.rs`（新增 `pub mod autostart;` / `pub mod shell;` / `pub mod mcp_supervisor;`）
+- Modify: `.gitignore`（13a-4：`!linux/dist/`）、`.github/workflows/linux.yml`（13a-4：加 `cargo check -p ytray-app`）
 
 **Interfaces:**
 - Consumes: `ytray_core` 的路径、设置、实例、运行时、MCP、更新模块。
 - Produces:
-  - `ytray_core::autostart`：`pub fn desktop_entry_contents(exec_path: &Path) -> String;`、`pub fn enable_autostart(file: &Path, exec_path: &Path) -> anyhow::Result<()>;`、`pub fn disable_autostart(file: &Path) -> anyhow::Result<()>;`、`pub fn current_executable() -> PathBuf;`（AppImage 场景取 `/proc/self/exe` 解析出的真实路径）。
-  - Tauri 命令（`#[tauri::command]`，前端以 `invoke("...")` 调用）：`list_runtimes`、`install_runtime`、`uninstall_runtime`、`list_instances`、`open_instance`、`stop_instance`、`focus_instance`、`get_settings`、`save_settings`、`start_mcp`、`stop_mcp`、`mcp_status`、`get_diagnostics`、`set_autostart`、`check_update`、`apply_update`。
-  - 托盘菜单项：显示/隐藏主窗口、打开实例管理、退出；实例列表变化时重建菜单。
-  - Native Messaging 宿主：以 `--native-messaging` 启动时进入宿主模式；宿主清单写入 `<profile>/NativeMessagingHosts/com.yaklang.ytray_engine.json`，内容 `{"name":"com.yaklang.ytray_engine","description":"YTray Yak engine bridge","path":"<当前可执行文件绝对路径>","type":"stdio","allowed_origins":["chrome-extension://mcnaombmlombekhbonfndagbcfhmoail/"]}`（对齐 macOS `BrowserEngineNativeHost.register`）。
+  - `ytray_core::autostart`：`pub enum AutostartState { Enabled, Disabled, Unavailable }`；
+    `pub fn desktop_entry_contents(executable: &Path) -> String`；
+    `pub fn autostart_state(paths: &AppPaths) -> AutostartState`；
+    `pub fn set_autostart(paths: &AppPaths, enabled: bool, executable: &Path) -> Result<(), AutostartError>`。
+    条目路径用现成的 `AppPaths::autostart_file`（`<config_home>/autostart/ytray.desktop`），模块**不自己读环境变量**。
+  - `ytray_core::shell`：`AppState`（paths/settings/instances/diagnostics/manager）、`AppState::new`、
+    命令函数（`list_runtimes` / `list_instances` / `open_instance` / `stop_instance` / `focus_instance` /
+    `get_settings` / `save_settings` / `autostart_state` / `set_autostart` / `set_autostart_with_executable` /
+    `recent_diagnostics`）、托盘模型（`TrayAction` / `TrayMenuEntry` / `build_tray_menu`）、
+    `current_executable()`（`/proc/self/exe` → `/proc/self/cmdline` → `/usr/bin/ytray`，**不 panic**）。
+  - `ytray_core::mcp_supervisor`：`McpSupervisor`（启停两个 MCP 端点）、`McpStatus { instance_port, page_port }`。
+  - Tauri 命令（`#[tauri::command]`，前端以 `invoke("...")` 调用）：`list_runtimes`、`list_instances`、
+    `open_instance`、`stop_instance`、`focus_instance`、`get_settings`、`save_settings`、
+    `autostart_state`、`set_autostart`、`recent_diagnostics`。
+  - 托盘菜单项：文案与顺序**唯一来源是 `shell::build_tray_menu`**（壳里不得另写一份）。
 
-- [ ] **Step 1: 写失败测试**
+- [ ] **Step 1（13a-1）: core 侧自启动模块** ✅ 已完成（`12b042f`）
+见 `task-13a-1-brief.md`。
 
-在 `linux/core/src/autostart.rs` 写入（壳层无法本机编译，故被测逻辑必须落在 core）：
+- [ ] **Step 2（13a-2）: core 侧壳层逻辑模块** ✅ 已完成（`466a11a`）
+见 `task-13a-2-brief.md`（AppState、命令、托盘模型、诊断读取、13 组测试要求）。
 
-```rust
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn desktop_entry_contains_absolute_exec() {
-        let entry = desktop_entry_contents(Path::new("/opt/ytray/ytray"));
-        assert!(entry.contains("Type=Application"));
-        assert!(entry.contains("Exec=/opt/ytray/ytray"));
-        assert!(entry.contains("X-GNOME-Autostart-enabled=true"));
-        assert!(entry.contains("Name=YTray"));
-    }
-    #[tokio::test]
-    async fn enable_and_disable_autostart() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("ytray.desktop");
-        enable_autostart(&file, Path::new("/opt/ytray/ytray")).await.unwrap();
-        assert!(file.exists());
-        disable_autostart(&file).await.unwrap();
-        assert!(!file.exists());
-    }
-}
-```
+- [ ] **Step 3（13a-3）: core 侧 MCP 端点监管**
+见 `task-13a-3-brief.md`（`McpSupervisor` / `McpStatus`、启停语义、8 组测试要求）。
 
-- [ ] **Step 2: 运行测试确认失败**
+- [ ] **Step 4（13a-4）: Tauri 壳**
+见 `task-13a-4-brief.md`（依赖写法、`tauri.conf.json` v2 schema、capabilities、命令、托盘、
+图标生成、CI 步骤、验收门）。
 
-Run: `cargo test -p ytray-core --manifest-path linux/Cargo.toml autostart::`
-Expected: 编译失败，`unresolved import super::desktop_entry_contents`。
-
-- [ ] **Step 3: 实现**
-
-- `linux/core/src/autostart.rs`：生成 desktop entry 文本（`[Desktop Entry]`、`Type=Application`、`Name=YTray`、`Exec=<绝对路径>`、`X-GNOME-Autostart-enabled=true`、`Terminal=false`、`X-GNOME-Autostart-Phase=Applications`），写入前确保父目录存在，写入权限 0644；`disable_autostart` 删除文件（不存在也算成功）。
-- `linux/src-tauri/`：`Cargo.toml` 依赖 `ytray-core`（path 依赖）、`tauri = { version = "2", features = ["tray-icon"] }`、`tauri-build = "2"`、`serde`、`serde_json`、`tokio`、`anyhow`；`tauri.conf.json` 的 `productName` 为 `YTray`、`identifier` 为 `com.yaklang.ytray`、`bundle.targets` 为 `["appimage", "deb"]`、`bundle.linux.deb.depends` 至少含 `libwebkit2gtk-4.1-0`、`libayatana-appindicator3-1`；`main.rs` 组装 `AppState`（`Arc<InstanceStore>`、`Arc<SettingsStore>`、`Arc<DiagnosticLog>`、MCP 服务句柄）并在 `setup` 里建托盘与菜单；`commands.rs` 只做参数转换与调用 core；`tray.rs` 在实例状态变化时重建菜单；`native_host.rs` 实现 `--native-messaging` 模式：stdin/stdout 按 4 字节长度前缀帧读写，转发到运行时目录下的 unix socket `yak-browser-bridge-v1-<instance-id>`（对齐 macOS `BrowserEngineNativeHost` 的帧格式与 socket 命名）。
-- 在 `linux/core/src/lib.rs` 加 `pub mod autostart;`。
-
-- [ ] **Step 4: 验证**
-
-本机：`cargo test -p ytray-core --manifest-path linux/Cargo.toml`（新增 2 个用例通过）。
-壳层：在 CI 验证——推送到分支后确认 `.github/workflows/linux.yml` 的 `linux` job 绿色；该 job 需要执行 `cargo check -p ytray-app --manifest-path linux/Cargo.toml`（在 ubuntu-24.04 上才有 webkit2gtk-4.1）。在 `linux.yml` 的 system deps 之后追加这一步：
+- [ ] **Step 5: 验证**
+本机：`cargo test -p ytray-core --manifest-path linux/Cargo.toml`；
+`cargo check -p ytray-app --manifest-path linux/Cargo.toml`（**本机可跑**：`.aptdeps/` 提供了
+webkit2gtk-4.1 头文件，`PKG_CONFIG_PATH` 指向它）。
+CI 追加：
 
 ```yaml
       - name: Check the Tauri shell
         run: cargo check -p ytray-app --manifest-path linux/Cargo.toml
 ```
 
-- [ ] **Step 5: 提交**
-
-```bash
-git add linux/core/src/autostart.rs linux/core/src/lib.rs linux/src-tauri .github/workflows/linux.yml
-git commit -m "feat(linux): add the tauri shell with tray autostart and native host"
-```
+- [ ] **Step 6: 提交**
+13a-1：`feat(linux): manage the xdg autostart entry`；
+13a-2：`feat(linux): add the application shell logic`；
+13a-3：`feat(linux): supervise the mcp endpoints`；
+13a-4：`feat(linux): assemble the tauri desktop shell`。
 
 ---
 
@@ -1372,36 +1378,3 @@ Expected: 均通过。
 git add linux/README.md CHANGELOG.md docs/superpowers/specs/2026-12-11-linux-desktop-design.md linux/core/tests/mcp_contract.rs
 git commit -m "docs: document the linux desktop app"
 ```
-
----
-
-## Controller Rulings（pre-flight，2026-12-11）
-
-以下裁决由 pre-flight 冲突扫描产出（全文见 `.superpowers/sdd/2026-12-11-linux-core-app/preflight.md` 的 `## Rulings` 段）。
-**裁决与任务正文冲突时，以裁决为准**；任务正文未被裁决触及的部分仍然有效。
-执行顺序（不是任务的编号顺序）：T1 → T2 → T3 → T4 → T5 → T6 → T7 → T8 → T9 → T10 → T11 → T12 → **T14 → T13** → T15 → T16。
-T14 必须先于 T13：T13 的 `check_update`/`apply_update` 命令依赖 T14 建立的 `linux/core/src/update.rs`（见 R-10）。
-
-| 任务 | 适用裁决 |
-|---|---|
-| T1 | R-01（被 R-37 取代）、R-02（被 R-38 取代）、R-36 |
-| T2 | R-27 |
-| T3 | R-18（`DiagnosticLog::new_with_retention`） |
-| T4 | R-15、R-16、R-17、R-18 |
-| T5 | R-07、R-18、R-36 |
-| T6 | R-26 |
-| T7 | R-21、R-22、R-33 |
-| T8 | R-16、R-19、R-20、R-23、R-26、R-28 |
-| T9 | R-31、R-33 |
-| T10 | R-03、R-04、R-05、R-08、R-33、R-36 |
-| T11 | R-04、R-06、R-07、R-08、R-33、R-36 |
-| T12 | R-08、R-09、R-29、R-30、R-33 |
-| T13 | R-10、R-11、R-12、R-24、R-32、R-37 |
-| T14 | R-10、R-33、R-34 |
-| T15 | R-11、R-13、R-14 |
-| T16 | R-09、R-14、R-25、R-35 |
-
-### 取代裁决
-
-- **R-37（取代 R-01）**：T1 声明 `members = ["core", "src-tauri"]`，并同时创建一个**占位 crate** `linux/src-tauri/Cargo.toml`（package 名 `ytray-app`，仅 `version.workspace`/`edition.workspace`/`license.workspace`，无任何依赖）+ `linux/src-tauri/src/lib.rs`（只含文档注释）。理由：workspace 在每个中间提交都必须可加载（Global Constraint 2），而占位 crate 让 T13 只需就地填充真实 Tauri crate，不必改 `linux/Cargo.toml` 的 members。判错代价：多一个要被 T13 覆盖的占位文件。
-- **R-38（取代 R-02）**：`linux/core/src/lib.rs` 顶部加 `extern crate self as ytray_core;`（RED 步就加），于是简报中的断言 `ytray_core::PLATFORM` 原样可用，RED 步唯一的失败仍是 `error[E0425]: cannot find value PLATFORM in crate ytray_core`。理由：保留简报逐字断言，同时让 RED 步语义正确。判错代价：断言写法与简报不一致。
