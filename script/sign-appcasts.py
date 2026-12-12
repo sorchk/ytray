@@ -60,6 +60,22 @@ def generate(directory, private_key, public_key):
             ET.indent(rss)
             ET.ElementTree(rss).write(directory / name, encoding='utf-8', xml_declaration=True)
             print(f'Signed and verified native update feed: {name}')
+        # The linux client updates itself in place: it downloads the payload and
+        # verifies an Ed25519 signature over the raw payload bytes with the
+        # embedded public key, so every linux asset needs a `signature` entry.
+        for asset in manifest['assets']:
+            if asset['platform'] != 'linux' or asset['kind'] not in {'appimage', 'deb'}:
+                continue
+            payload = directory / asset['filename']
+            if payload.parent != directory or hashlib.sha256(payload.read_bytes()).hexdigest() != asset['sha256'] or payload.stat().st_size != asset['size']:
+                raise ValueError('Release payload mismatch before signing')
+            signature = subprocess.check_output(['openssl', 'pkeyutl', '-sign', '-rawin', '-inkey', str(key), '-in', str(payload)])
+            sig = Path(temp) / 'signature'; sig.write_bytes(signature)
+            subprocess.run(['openssl', 'pkeyutl', '-verify', '-pubin', '-inkey', str(pub), '-rawin', '-in', str(payload), '-sigfile', str(sig)], check=True, stdout=subprocess.DEVNULL)
+            asset['signature'] = base64.b64encode(signature).decode()
+            print(f'Signed and verified linux payload: {asset["filename"]}')
+        # The manifest keeps the exact format prepare-release-assets.py writes.
+        (directory / 'manifest.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + '\n')
 
 if __name__ == '__main__':
     generate(sys.argv[1], os.environ['YTRAY_UPDATE_PRIVATE_KEY'], (ROOT / 'resources/updates/ed25519-public-key.txt').read_text())

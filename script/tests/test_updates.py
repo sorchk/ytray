@@ -60,6 +60,67 @@ class Updates(unittest.TestCase):
             (directory / ('YTray-0.2.0-' + payloads[0])).write_bytes(b'tampered')
             with self.assertRaises(ValueError): signer.generate(directory, key.read_text(), public)
 
+    def release_fixture(self, directory):
+        """Create a throwaway Ed25519 key pair and the six fake release payloads."""
+        key = directory / 'private.pem'
+        subprocess.run(['openssl', 'genpkey', '-algorithm', 'ED25519', '-out', str(key)], check=True)
+        public = base64.b64encode(subprocess.check_output(['openssl', 'pkey', '-in', str(key), '-pubout', '-outform', 'DER'])[12:]).decode()
+        payloads = ['darwin-arm64.dmg', 'darwin-amd64.dmg', 'windows-amd64-setup.exe', 'windows-386-setup.exe',
+                    'linux-amd64.AppImage', 'linux-amd64.deb']
+        for suffix in payloads: (directory / ('YTray-0.2.0-' + suffix)).write_bytes(('fixture ' + suffix).encode())
+        commit = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()
+        module('prepare-release-assets.py').prepare(directory, '0.2.0', commit, 'Signed update <details>', '0.2.4')
+        return key, public
+
+    def test_linux_assets_are_signed_in_manifest(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            key, public = self.release_fixture(directory)
+            signer = module('sign-appcasts.py')
+            signer.generate(directory, key.read_text(), public)
+            manifest = json.loads((directory / 'manifest.json').read_text())
+            linux = [asset for asset in manifest['assets'] if asset['platform'] == 'linux']
+            self.assertEqual(sorted(asset['kind'] for asset in linux), ['appimage', 'deb'])
+            pub = directory / 'public.pem'
+            subprocess.run(['openssl', 'pkey', '-in', str(key), '-pubout', '-out', str(pub)], check=True)
+            for asset in linux:
+                signature_b64 = asset['signature']
+                self.assertIsInstance(signature_b64, str)
+                raw = base64.b64decode(signature_b64, validate=True)
+                self.assertEqual(len(raw), 64)
+                sigfile = directory / 'signature.bin'
+                sigfile.write_bytes(raw)
+                subprocess.run(['openssl', 'pkeyutl', '-verify', '-pubin', '-inkey', str(pub), '-rawin',
+                                '-in', str(directory / asset['filename']), '-sigfile', str(sigfile)],
+                               check=True, stdout=subprocess.DEVNULL)
+            # The manifest is written back in exactly the format prepare-release-assets.py uses.
+            self.assertEqual((directory / 'manifest.json').read_text(),
+                             json.dumps(manifest, indent=2, ensure_ascii=False) + '\n')
+            # The appcast set stays exactly the four mac/windows feeds.
+            self.assertEqual(sorted(path.name for path in directory.glob('appcast-*.xml')),
+                             ['appcast-macos-amd64.xml', 'appcast-macos-arm64.xml',
+                              'appcast-windows-386.xml', 'appcast-windows-amd64.xml'])
+
+    def test_linux_signing_rejects_a_tampered_payload(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            key, public = self.release_fixture(directory)
+            signer = module('sign-appcasts.py')
+            (directory / 'YTray-0.2.0-linux-amd64.AppImage').write_bytes(b'tampered')
+            with self.assertRaises(ValueError) as raised:
+                signer.generate(directory, key.read_text(), public)
+            self.assertEqual(str(raised.exception), 'Release payload mismatch before signing')
+
+    def test_linux_signing_rejects_a_mismatched_public_key(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            key, public = self.release_fixture(directory)
+            signer = module('sign-appcasts.py')
+            with self.assertRaises(ValueError) as raised:
+                signer.generate(directory, key.read_text(), base64.b64encode(bytes(32)).decode())
+            self.assertEqual(str(raised.exception),
+                             'CI update signing key does not match the embedded public key')
+
     def test_prepare_includes_linux_assets(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
