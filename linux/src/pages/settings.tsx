@@ -203,6 +203,9 @@ export default function SettingsPage() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The reason the settings could not be read: it is the reason of the
+  // failure state of the page, and not the reason of a failed save.
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   // The autostart is not part of the settings file, so it has its own state.
@@ -217,13 +220,16 @@ export default function SettingsPage() {
 
   const load = useCallback(async () => {
     setLoading(true);
+    setError(null);
     try {
       const current = await getSettings();
       setSettings(current);
       setForm(toForm(current));
-      setError(null);
+      setLoadError(null);
     } catch (caught) {
-      setError(toMessage(caught));
+      // The settings could not be read: the page says it and offers a retry
+      // instead of waiting for settings that will never come.
+      setLoadError(toMessage(caught));
     } finally {
       setLoading(false);
     }
@@ -367,8 +373,19 @@ export default function SettingsPage() {
       {error ? <div className="text-sm text-destructive">{error}</div> : null}
       {notice ? <div className="text-sm text-muted-foreground">{notice}</div> : null}
 
-      {loading || !form ? (
+      {loading ? (
         <div className="text-sm text-muted-foreground">加载中…</div>
+      ) : loadError ? (
+        <div className="flex flex-col gap-2">
+          <p className="text-sm text-destructive">读取设置失败：{loadError}</p>
+          <div>
+            <Button variant="outline" size="sm" onClick={() => void load()}>
+              重试
+            </Button>
+          </div>
+        </div>
+      ) : !form ? (
+        <div className="text-sm text-muted-foreground">暂无设置数据。</div>
       ) : (
         <div className="flex flex-col gap-6">
           <section className="flex flex-col gap-4 rounded-lg border border-border bg-card p-4">
@@ -489,6 +506,8 @@ export default function SettingsPage() {
               <SwitchRow
                 id="auto-connect-yakit"
                 label="自动连接 Yakit"
+                hint="Linux 版暂不支持自动连接 Yakit（仅 macOS / Windows 版提供）。"
+                disabled
                 checked={form.autoConnectYakit}
                 onChange={() =>
                   setForm((current) =>
@@ -504,7 +523,7 @@ export default function SettingsPage() {
               <Field
                 id="additional-flags"
                 label="额外启动参数"
-                hint="每行一个参数，参数以 -- 开头；写错的参数会在启动实例时报错。"
+                hint="每行一个参数，参数必须以 -- 开头；--user-data-dir、--remote-debugging-port、--proxy-server 等前缀会被拒绝。"
               >
                 <textarea
                   id="additional-flags"

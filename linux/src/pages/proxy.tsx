@@ -142,17 +142,23 @@ export default function ProxyPage() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The reason the settings could not be read: it is the reason of the
+  // failure state of the page, and not the reason of a failed save.
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
+    setError(null);
     try {
       const current = await getSettings();
       setSettings(current);
       setForm(toForm(current));
-      setError(null);
+      setLoadError(null);
     } catch (caught) {
-      setError(toMessage(caught));
+      // The settings could not be read: the page says it and offers a retry
+      // instead of waiting for settings that will never come.
+      setLoadError(toMessage(caught));
     } finally {
       setLoading(false);
     }
@@ -306,8 +312,19 @@ export default function ProxyPage() {
       {error ? <div className="text-sm text-destructive">{error}</div> : null}
       {notice ? <div className="text-sm text-muted-foreground">{notice}</div> : null}
 
-      {loading || !form ? (
+      {loading ? (
         <div className="text-sm text-muted-foreground">加载中…</div>
+      ) : loadError ? (
+        <div className="flex flex-col gap-2">
+          <p className="text-sm text-destructive">读取设置失败：{loadError}</p>
+          <div>
+            <Button variant="outline" size="sm" onClick={() => void load()}>
+              重试
+            </Button>
+          </div>
+        </div>
+      ) : !form ? (
+        <div className="text-sm text-muted-foreground">暂无设置数据。</div>
       ) : (
         <div className="flex flex-col gap-6">
           <section className="flex flex-col gap-4 rounded-lg border border-border bg-card p-4">
@@ -417,7 +434,7 @@ export default function ProxyPage() {
               <Field
                 id="preset-check-target"
                 label="检查目标"
-                hint="检查预设代理时访问的地址，留空表示不检查。"
+                hint="Linux 版暂未接入代理连通性检测；这里填写的地址仅会被保存，不会发起检测。"
               >
                 <input
                   id="preset-check-target"
