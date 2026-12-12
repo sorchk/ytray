@@ -12,21 +12,65 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 
 [[ "$VERSION" =~ $VERSION_RE ]] || die "invalid version: $VERSION"
 [[ -s "$MANIFEST" ]] || die "manifest is missing: $MANIFEST"
-jq -e --arg version "$VERSION" --arg base "$PUBLIC_BASE_URL/$VERSION/" '
+jq -e --arg version "$VERSION" '
   .schema_version == 1 and .product == "ytray" and .version == $version and
-  (.plugin.version | type == "string" and length > 0) and
-  (.assets | type == "array" and length == 4) and
-  ([.assets[] | .platform + ":" + .architecture + ":" + .kind] | sort) ==
-    ["darwin:amd64:dmg", "darwin:arm64:dmg", "windows:386:setup", "windows:amd64:setup"] and
-  all(.assets[];
-    (.platform == "darwin" or .platform == "windows") and
-    (.architecture == "arm64" or .architecture == "amd64" or .architecture == "386") and
-    (.filename | type == "string" and test("^[^/\\\\]+$")) and
-    (.url | startswith($base)) and
-    (.sha256 | test("^[a-f0-9]{64}$")) and
-    (.size | type == "number" and . > 0)
-  )
-' "$MANIFEST" >/dev/null || die "manifest schema validation failed"
+  (.plugin.version | type == "string" and length > 0)
+' "$MANIFEST" >/dev/null ||
+  die "manifest schema validation failed: schema_version, product, version or plugin.version is invalid"
+
+jq -e '.assets | type == "array"' "$MANIFEST" >/dev/null ||
+  die "manifest schema validation failed: assets must be an array"
+
+# The asset count is relaxed from "exactly four" to "at least five", every
+# further asset only has to stay inside the whitelists below.
+asset_count="$(jq -r '.assets | length' "$MANIFEST")"
+[[ "$asset_count" -ge 5 ]] ||
+  die "manifest schema validation failed: expected at least 5 assets, found $asset_count"
+
+# The platform, kind and architecture whitelists. The linux platform only ships
+# the amd64 build, so linux:arm64 and friends are rejected here.
+unsupported_assets="$(jq -r '
+  [.assets[]
+    | select(
+        (.platform != "darwin" and .platform != "windows" and .platform != "linux") or
+        (.kind != "dmg" and .kind != "setup" and .kind != "appimage" and .kind != "deb") or
+        (.architecture != "arm64" and .architecture != "amd64" and .architecture != "386") or
+        (.platform == "linux" and .architecture != "amd64")
+      )
+    | (.platform // "?") + ":" + (.architecture // "?") + ":" + (.kind // "?")]
+  | join(", ")
+' "$MANIFEST")" || die "manifest schema validation failed: the manifest is not a valid asset list"
+[[ -z "$unsupported_assets" ]] ||
+  die "manifest schema validation failed: unsupported assets: $unsupported_assets"
+
+# The assets every release has to ship.
+missing_assets="$(jq -r --argjson required '[
+  "darwin:amd64:dmg",
+  "darwin:arm64:dmg",
+  "windows:386:setup",
+  "windows:amd64:setup",
+  "linux:amd64:appimage"
+]' '
+  $required - [.assets[] | .platform + ":" + .architecture + ":" + .kind] | join(", ")
+' "$MANIFEST")" || die "manifest schema validation failed: the manifest is not a valid asset list"
+[[ -z "$missing_assets" ]] ||
+  die "manifest schema validation failed: missing required assets: $missing_assets"
+
+# The per asset invariants, unchanged, reported with the offending assets.
+reject_assets() {
+  local condition="$1" reason="$2" offenders=""
+  if ! jq -e --arg base "$PUBLIC_BASE_URL/$VERSION/" "all(.assets[]; ($condition))" "$MANIFEST" >/dev/null 2>&1; then
+    offenders="$(jq -r --arg base "$PUBLIC_BASE_URL/$VERSION/" \
+      "[.assets[] | select(($condition) | not) | (.platform // \"?\") + \":\" + (.architecture // \"?\") + \":\" + (.kind // \"?\")] | join(\", \")" \
+      "$MANIFEST" 2>/dev/null || true)"
+    die "manifest schema validation failed: $reason${offenders:+ (offending assets: $offenders)}"
+  fi
+}
+
+reject_assets '(.filename | type == "string" and test("^[^/\\\\]+$"))' 'filename must be a path segment without / or \\'
+reject_assets '(.url | startswith($base))' "url must start with $PUBLIC_BASE_URL/$VERSION/"
+reject_assets '(.sha256 | test("^[a-f0-9]{64}$"))' 'sha256 must match ^[a-f0-9]{64}$'
+reject_assets '(.size | type == "number" and . > 0)' 'size must be a number greater than 0'
 
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
