@@ -12,6 +12,14 @@ Windows 安装版沿用原有 Inno Setup AppId、安装目录与权限模型，�
 
 下载失败、签名失败或用户取消均保留当前可用版本。开发包、未打包的 Swift 程序、Debug、UI 渲染和测试进程不会自动检查或安装正式更新。0.1.x 原有更新器仍能读取兼容的 `latest.json` 并升级到 0.2.0，升级后使用新引擎。
 
+## Linux 桌面版（当前状态）
+
+Linux 桌面版的核心更新逻辑已经实现，但应用侧尚未接线。`linux/core/src/update.rs` 完成了清单校验、Ed25519 验签、下载、SHA-256 与大小校验和原子替换，公钥复用 `resources/updates/ed25519-public-key.txt` 里的同一把，核心层有单元测试覆盖；而 `linux/src-tauri/src/lib.rs` 的 `invoke_handler` 只注册了 10 个命令，没有更新命令，`linux/src-tauri/Cargo.toml` 也没有接入 updater 插件，`linux/src/pages/settings.tsx` 里没有更新的入口，因此还没有“设置 → YTray 更新”这样的安装入口。`download_and_verify`、`replace_current_binary` 与 `replace_binary_at` 除测试之外没有调用点，下载与替换没有接到任何命令或界面上。
+
+Linux 现在的唯一入口是托盘菜单。它只做版本检查，提示“发现新版本 X（当前 Y），请到发布页下载”，代码里写明这一步不下载任何东西。AppImage 需要手动替换文件才能更新，deb 由系统包管理器接管，不提供应用内更新。
+
+阶段二的发布流水线已经合入：Linux 资产会被写入 `signature` 字段，版本清单允许 Linux 资产，`script/verify-release-cdn.sh` 已把 `linux` 纳入期望平台，CI 也有 `linux` job。但官方 Linux 安装包自 0.3.6 发布起才提供，0.3.6 发布之前线上 `latest.json` 里没有 Linux 资产。端到端的更新流程目前走不通，缺的不只是发布资产，还缺应用侧的接线，两个前提都还没有满足。
+
 ## 更新信任与依赖
 
 - Sparkle 2.9.6：固定 SPM 分发 ZIP SHA-256，保留 Framework 符号链接，签署各个 XPC／辅助进程，再签署应用并完成 Apple 公证。
