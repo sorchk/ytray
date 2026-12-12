@@ -1280,61 +1280,66 @@ git commit -m "feat(linux): verify and apply signed appimage updates"
 
 ---
 
-### Task 15: React 前端
+### Task 15: React 前端（拆成 15a 脚手架 / 15b 实例+运行时 / 15c 代理+设置）
+
+> **拆分原因（控制器 2026-12-12）**：单任务规模过大（脚手架 + 4 个页面 + 契约类型），一次实现失败/超时的代价太高。
+> 三个子任务串行优先、15b 与 15c 可并行（改不同文件）。三份权威 brief 在
+> `.superpowers/sdd/2026-12-11-linux-core-app/task-15{a,b,c}-brief.md`。
+
+#### Task 15a: 前端脚手架（Vite + React 19 + TS + Tailwind v4 + 设计 token）
 
 **Files:**
-- Create: `linux/package.json`
-- Create: `linux/vite.config.ts`
-- Create: `linux/tsconfig.json`
-- Create: `linux/index.html`
-- Create: `linux/src/main.tsx`
-- Create: `linux/src/App.tsx`
-- Create: `linux/src/lib/api.ts`
-- Create: `linux/src/pages/runtime.tsx`
-- Create: `linux/src/pages/instances.tsx`
-- Create: `linux/src/pages/proxy.tsx`
-- Create: `linux/src/pages/settings.tsx`
-- Create: `linux/src/components/`（按需）
+- Create: `linux/package.json`、`linux/package-lock.json`、`linux/vite.config.ts`
+- Create: `linux/tsconfig.json`、`linux/tsconfig.node.json`、`linux/index.html`
+- Create: `linux/src/main.tsx`、`linux/src/App.tsx`、`linux/src/styles.css`
+- Create: `linux/src/lib/{types,api,utils}.ts`
+- Create: `linux/src/pages/{runtimes,instances,proxy,settings}.tsx`（**本任务只放占位**）
+- Create: `linux/src/components/ui/{button,sheet}.tsx`（从 `site/src/components/ui/` 复制）
+- Modify: `linux/dist/**`（构建产物，必须提交）
 
 **Interfaces:**
-- Consumes: Task 13 的 Tauri 命令（`invoke`）。
-- Produces: 四个页面——运行时（发现列表、安装/卸载 Chrome for Testing、设为默认）、实例（新建/聚焦/停止/历史）、代理（预设、规范化、连通性检测、账号密码）、设置（默认运行时、调试端口、自启开关、检查更新、诊断日志、MCP 端点展示）。前端只通过 `invoke` 通信，不直接读文件。
+- Consumes: Task 13a-4 的 Tauri 命令契约（10 个 `invoke`，参数名 camelCase）。
+- Produces: `types.ts`（`RuntimeInfo`/`InstanceInfo`/`SettingsInfo`/`ProxyPreset`/`DiagnosticEntry` 等逐字契约）、
+  `api.ts`（10 个封装）、`App.tsx`（四个页签，**不引路由库**）、设计 token（从 `site/src/app/globals.css` 复制）。
 
-- [ ] **Step 1: 写失败检查**
+- [ ] **Step 1: 写失败检查** —— `linux/package.json` 的 `scripts` 加 `"typecheck": "tsc --noEmit"`，先不写类型 → `tsc` 报 `Cannot find name 'RuntimeInfo'`。
+- [ ] **Step 2: 运行检查确认失败** —— `cd linux && npm install && npm run typecheck` → 失败。
+- [ ] **Step 3: 实现** —— 依赖版本与 `site/package.json` 对齐（react ^19.2.8 / react-dom ^19.2.8 / typescript ^5.9.3 /
+  tailwindcss ^4.3.3 / lucide-react ^1.33.0 / **radix-ui ^1.6.7（统一包，不是 `@radix-ui/react-*`）** / shadcn ^4.19.0 /
+  tw-animate-css ^1.4.0 / clsx ^2.1.1 / tailwind-merge ^3.6.0 / class-variance-authority ^0.7.1）；`vite` 与
+  `@vitejs/plugin-react` 用 npm 最新稳定版。`vite.config.ts`：`server.port = 1420`、`build.target = "es2021"`、
+  `build.outDir = "dist"`、`envPrefix = ["VITE_", "TAURI_"]`、Tailwind v4 插件、别名 `@` → `src`（ESM 下用 `fileURLToPath`）。
+- [ ] **Step 4: 运行检查确认通过** —— `npm run typecheck && npm run build` → 均通过（`dist/` 生成并提交）。
+- [ ] **Step 5: 提交** —— `git commit -m "feat(linux): add the react front end scaffold"`
 
-在 `linux/package.json` 的 `scripts` 中加入 `"typecheck": "tsc --noEmit"`，并新建 `linux/src/lib/api.ts`：
+#### Task 15b: 实例页 + 运行时页
 
-```ts
-import { invoke } from '@tauri-apps/api/core';
-export const listRuntimes = () => invoke<Runtime[]>('list_runtimes');
-export const openInstance = (input: OpenInstanceInput) => invoke<BrowserInstance>('open_instance', { input });
-```
+**Files:** `linux/src/pages/instances.tsx`、`linux/src/pages/runtimes.tsx`（整体重写），必要时追加 `linux/src/lib/{api,types}.ts`。
 
-先不写 `Runtime`/`OpenInstanceInput` 类型 → `typecheck` 报错。
+**Interfaces:**
+- Consumes: 15a 的 `api.ts`/`types.ts`；Task 13a-4 的 `list_instances`/`open_instance`/`stop_instance`/`focus_instance`/`list_runtimes`/`get_settings`/`save_settings`。
+- Produces: 实例页（运行中/历史分区、`includeHistory` 切换、打开/聚焦/停止、5 秒自动刷新开关、身份色点）与运行时页（列表、设为默认、托管运行时安装未暴露命令的降级说明）。
 
-- [ ] **Step 2: 运行检查确认失败**
+- [ ] **Step 1: 写失败检查** —— 页面先引用未实现的 api 封装 → `tsc` 报错。
+- [ ] **Step 2: 运行检查确认失败** —— `npm run typecheck` → 失败。
+- [ ] **Step 3: 实现** —— 身份色算法必须逐字照抄 `linux/core/src/identity.rs`（色板 6 色 + `(max(1, 字母序号) - 1) % 6`）。
+- [ ] **Step 4: 运行检查确认通过** —— `npm run typecheck && npm run build`。
+- [ ] **Step 5: 提交** —— `git commit -m "feat(linux): add the instance and runtime pages"`
 
-Run: `cd linux && npm install && npm run typecheck`
-Expected: 失败，`Cannot find name 'Runtime'`。
+#### Task 15c: 代理页 + 设置页
 
-- [ ] **Step 3: 实现**
+**Files:** `linux/src/pages/proxy.tsx`、`linux/src/pages/settings.tsx`（整体重写），必要时追加 `linux/src/lib/{api,types}.ts`。
 
-- `linux/package.json`：`react` 19、`react-dom` 19、`@tauri-apps/api` 2、`@tauri-apps/cli` 2、`vite`、`@vitejs/plugin-react`、`typescript`、`tailwindcss` 4、`@tailwindcss/vite`、shadcn/ui 依赖（`class-variance-authority`、`clsx`、`tailwind-merge`、`lucide-react`、`@radix-ui/react-*`）；脚本 `dev`、`build`（`tsc --noEmit && vite build`）、`tauri`、`typecheck`。
-- `vite.config.ts`：Tauri 插件配置 `server.port = 1420`、`build.target = "es2021"`、`envPrefix = ["VITE_", "TAURI_"]`、Tailwind v4 插件。
-- 四个页面按 §7 的功能清单实现，所有数据走 `api.ts`；设计 token 与 `site/` 对齐（复用 `site/src/lib/site.ts` 的色板常量，通过相对路径 import 或复制一份并在注释里标注来源）。
-- 类型定义放 `linux/src/lib/types.ts`：`Runtime`、`BrowserInstance`、`LaunchSettings`、`ProxyPreset`、`UpdateInfo`。
+**Interfaces:**
+- Consumes: 15a 的 `api.ts`/`types.ts`；Task 13a-4 的 `get_settings`/`save_settings`/`autostart_state`/`set_autostart`/`recent_diagnostics`。
+- Produces: 代理页（预设代理表单 + 最近预设"填入"；实时代理凭据**只读**，因为 core 的 `proxy_password` 是 `#[serde(skip)]`）
+  与设置页（11 项设置 + `defaultPluginIDs` 逗号编解码、自启动三态开关、诊断表格、MCP 端点只读信息块）。
 
-- [ ] **Step 4: 运行检查确认通过**
-
-Run: `cd linux && npm run typecheck && npm run build`
-Expected: 均通过（`dist/` 生成）。
-
-- [ ] **Step 5: 提交**
-
-```bash
-git add linux/package.json linux/package-lock.json linux/vite.config.ts linux/tsconfig.json linux/index.html linux/src
-git commit -m "feat(linux): add the react front end"
-```
+- [ ] **Step 1: 写失败检查** —— 同上，`tsc` 先红。
+- [ ] **Step 2: 运行检查确认失败** —— `npm run typecheck` → 失败。
+- [ ] **Step 3: 实现** —— 所有保存必须"先 `get_settings` 再 `save_settings({...settings, 改动字段})`"，不许整体替换。
+- [ ] **Step 4: 运行检查确认通过** —— `npm run typecheck && npm run build`。
+- [ ] **Step 5: 提交** —— `git commit -m "feat(linux): add the proxy and settings pages"`
 
 ---
 
