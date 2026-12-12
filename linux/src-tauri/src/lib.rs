@@ -13,6 +13,8 @@ mod tray;
 mod contract_tests;
 #[cfg(test)]
 mod mcp_auto_start_tests;
+#[cfg(test)]
+mod version_tests;
 
 use std::sync::Arc;
 use tauri::Manager;
@@ -22,7 +24,7 @@ use ytray_core::mcp_supervisor::{McpStatus, McpSupervisor};
 use ytray_core::shell::{self, AppState};
 
 /// The version the MCP endpoints report.
-pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const VERSION: &str = env!("YTRAY_VERSION");
 
 /// The ports the two MCP endpoints listen on.
 ///

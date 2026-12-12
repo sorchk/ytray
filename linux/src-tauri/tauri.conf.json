@@ -3,7 +3,11 @@
   "productName": "YTray",
   "identifier": "io.yaklang.ytray",
   "build": {
-    "frontendDist": "../dist"
+    "frontendDist": "../dist",
+    "beforeBuildCommand": {
+      "script": "npm --prefix .. run build",
+      "cwd": "."
+    }
   },
   "app": {
     "withGlobalTauri": true,
@@ -22,7 +26,10 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["deb", "rpm"],
+    "targets": [
+      "appimage",
+      "deb"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
