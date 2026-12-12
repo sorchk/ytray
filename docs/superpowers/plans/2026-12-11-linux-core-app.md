@@ -1117,70 +1117,64 @@ git commit -m "test: pin the shared mcp tool contract across platforms"
 
 ### Task 13: Tauri 桌面壳（命令、状态、托盘、自启、Native Messaging 宿主）
 
+> **控制器修订（2026-12-12）**：本任务被拆成 **13a-1 / 13a-2 / 13a-3** 三个子任务执行，
+> 权威指令分别是 `.superpowers/sdd/2026-12-11-linux-core-app/task-13a-{1,2}-brief.md`
+> 与 `task-13a-3-brief.md`。三处与本节原文的偏差以子任务指令为准：
+> ① **自启动 API 是同步的**（原文的 `.await` 是笔误）；
+> ② **`Exec=` 必须带双引号**（desktop entry 规范要求保留字符用引号包住，原文的 `Exec=<绝对路径>` 缺少引号）；
+> ③ 桌面条目内容固定为：`[Desktop Entry]` / `Type=Application` / `Name=YTray` /
+>    `Comment=YTray browser manager` / `Exec="<绝对路径>"` / `Terminal=false` /
+>    `X-GNOME-Autostart-enabled=true`（原文的 `X-GNOME-Autostart-Phase=Applications` 一行已去掉）。
+> 另外，**所有可测逻辑必须落在 `ytray-core`**（本机没有 webkit2gtk-4.1 / libayatana-appindicator3，
+> `cargo check -p ytray-app` 本机跑不了），`ytray-app` 只做胶水。
+
 **Files:**
-- Create: `linux/src-tauri/Cargo.toml`
-- Create: `linux/src-tauri/build.rs`
-- Create: `linux/src-tauri/tauri.conf.json`
-- Create: `linux/src-tauri/capabilities/default.json`
-- Create: `linux/src-tauri/src/main.rs`
-- Create: `linux/src-tauri/src/state.rs`
-- Create: `linux/src-tauri/src/commands.rs`
-- Create: `linux/src-tauri/src/tray.rs`
-- Create: `linux/src-tauri/src/autostart.rs`
-- Create: `linux/src-tauri/src/native_host.rs`
-- Modify: `linux/core/src/lib.rs`（新增 `pub mod autostart;`）
+- Create: `linux/core/src/autostart.rs`（13a-1：XDG 自启动条目管理）
+- Create: `linux/core/src/native_messaging.rs`（13a-2：Yak 引擎 native messaging 桥）
+- Create: `linux/src-tauri/Cargo.toml` / `build.rs` / `tauri.conf.json` / `capabilities/default.json`（13a-3）
+- Create: `linux/src-tauri/src/main.rs` / `state.rs` / `commands.rs` / `tray.rs`（13a-3）
+- Modify: `linux/core/src/lib.rs`（新增 `pub mod autostart;` 与 `pub mod native_messaging;`）
 
 **Interfaces:**
 - Consumes: `ytray_core` 的路径、设置、实例、运行时、MCP、更新模块。
 - Produces:
-  - `ytray_core::autostart`：`pub fn desktop_entry_contents(exec_path: &Path) -> String;`、`pub fn enable_autostart(file: &Path, exec_path: &Path) -> anyhow::Result<()>;`、`pub fn disable_autostart(file: &Path) -> anyhow::Result<()>;`、`pub fn current_executable() -> PathBuf;`（AppImage 场景取 `/proc/self/exe` 解析出的真实路径）。
-  - Tauri 命令（`#[tauri::command]`，前端以 `invoke("...")` 调用）：`list_runtimes`、`install_runtime`、`uninstall_runtime`、`list_instances`、`open_instance`、`stop_instance`、`focus_instance`、`get_settings`、`save_settings`、`start_mcp`、`stop_mcp`、`mcp_status`、`get_diagnostics`、`set_autostart`、`check_update`、`apply_update`。
+  - `ytray_core::autostart`：`pub enum AutostartState { Enabled, Disabled, Unavailable }`；
+    `pub fn desktop_entry_contents(executable: &Path) -> String`；
+    `pub fn autostart_state(paths: &AppPaths) -> AutostartState`；
+    `pub fn set_autostart(paths: &AppPaths, enabled: bool, executable: &Path) -> Result<(), AutostartError>`。
+    条目路径用现成的 `AppPaths::autostart_file`（`<config_home>/autostart/ytray.desktop`），模块**不自己读环境变量**。
+  - `ytray_core::native_messaging`：宿主清单写入、4 字节小端长度前缀的帧编解码、
+    引擎实例 ID 校验、引擎目标发现与校验、unix socket 连接（`std::os::unix::net::UnixStream`，不用 unsafe）。
+    Linux 的运行时目录是 `$XDG_RUNTIME_DIR/ytray`（macOS 是 `/tmp/yak-be-<euid>`，**有意差异**）。
+  - Tauri 命令（`#[tauri::command]`，前端以 `invoke("...")` 调用）：`list_runtimes`、`install_runtime`、
+    `uninstall_runtime`、`list_instances`、`open_instance`、`stop_instance`、`focus_instance`、
+    `get_settings`、`save_settings`、`start_mcp`、`stop_mcp`、`mcp_status`、`get_diagnostics`、
+    `set_autostart`、`check_update`、`apply_update`。
   - 托盘菜单项：显示/隐藏主窗口、打开实例管理、退出；实例列表变化时重建菜单。
-  - Native Messaging 宿主：以 `--native-messaging` 启动时进入宿主模式；宿主清单写入 `<profile>/NativeMessagingHosts/com.yaklang.ytray_engine.json`，内容 `{"name":"com.yaklang.ytray_engine","description":"YTray Yak engine bridge","path":"<当前可执行文件绝对路径>","type":"stdio","allowed_origins":["chrome-extension://mcnaombmlombekhbonfndagbcfhmoail/"]}`（对齐 macOS `BrowserEngineNativeHost.register`）。
+  - Native Messaging 宿主：以 `--native-messaging` 启动时进入宿主模式（13a-3）；
+    宿主清单写入 `<profile>/NativeMessagingHosts/com.yaklang.ytray_engine.json`，内容
+    `{"name":"com.yaklang.ytray_engine","description":"YTray Yak engine bridge","path":"<当前可执行文件绝对路径>","type":"stdio","allowed_origins":["chrome-extension://mcnaombmlombekhbonfndagbcfhmoail/"]}`
+    （对齐 macOS `BrowserEngineNativeHost.register`；`<profile>` 是**实例的 user-data-dir**，
+    见 `darwin/Sources/YTray/BrowserLauncher.swift:270-274` 的调用点）。
 
-- [ ] **Step 1: 写失败测试**
+- [ ] **Step 1（13a-1）: core 侧自启动模块**
+见 `task-13a-1-brief.md`（API、条目模板、写入配方、9 条测试要求）。
 
-在 `linux/core/src/autostart.rs` 写入（壳层无法本机编译，故被测逻辑必须落在 core）：
+- [ ] **Step 2（13a-2）: core 侧 native messaging 模块**
+见 `task-13a-2-brief.md`（macOS 事实表、API、13 组测试要求、与 macOS 的有意差异清单）。
 
-```rust
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn desktop_entry_contains_absolute_exec() {
-        let entry = desktop_entry_contents(Path::new("/opt/ytray/ytray"));
-        assert!(entry.contains("Type=Application"));
-        assert!(entry.contains("Exec=/opt/ytray/ytray"));
-        assert!(entry.contains("X-GNOME-Autostart-enabled=true"));
-        assert!(entry.contains("Name=YTray"));
-    }
-    #[tokio::test]
-    async fn enable_and_disable_autostart() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("ytray.desktop");
-        enable_autostart(&file, Path::new("/opt/ytray/ytray")).await.unwrap();
-        assert!(file.exists());
-        disable_autostart(&file).await.unwrap();
-        assert!(!file.exists());
-    }
-}
-```
-
-- [ ] **Step 2: 运行测试确认失败**
-
-Run: `cargo test -p ytray-core --manifest-path linux/Cargo.toml autostart::`
-Expected: 编译失败，`unresolved import super::desktop_entry_contents`。
-
-- [ ] **Step 3: 实现**
-
-- `linux/core/src/autostart.rs`：生成 desktop entry 文本（`[Desktop Entry]`、`Type=Application`、`Name=YTray`、`Exec=<绝对路径>`、`X-GNOME-Autostart-enabled=true`、`Terminal=false`、`X-GNOME-Autostart-Phase=Applications`），写入前确保父目录存在，写入权限 0644；`disable_autostart` 删除文件（不存在也算成功）。
-- `linux/src-tauri/`：`Cargo.toml` 依赖 `ytray-core`（path 依赖）、`tauri = { version = "2", features = ["tray-icon"] }`、`tauri-build = "2"`、`serde`、`serde_json`、`tokio`、`anyhow`；`tauri.conf.json` 的 `productName` 为 `YTray`、`identifier` 为 `com.yaklang.ytray`、`bundle.targets` 为 `["appimage", "deb"]`、`bundle.linux.deb.depends` 至少含 `libwebkit2gtk-4.1-0`、`libayatana-appindicator3-1`；`main.rs` 组装 `AppState`（`Arc<InstanceStore>`、`Arc<SettingsStore>`、`Arc<DiagnosticLog>`、MCP 服务句柄）并在 `setup` 里建托盘与菜单；`commands.rs` 只做参数转换与调用 core；`tray.rs` 在实例状态变化时重建菜单；`native_host.rs` 实现 `--native-messaging` 模式：stdin/stdout 按 4 字节长度前缀帧读写，转发到运行时目录下的 unix socket `yak-browser-bridge-v1-<instance-id>`（对齐 macOS `BrowserEngineNativeHost` 的帧格式与 socket 命名）。
-- 在 `linux/core/src/lib.rs` 加 `pub mod autostart;`。
+- [ ] **Step 3（13a-3）: Tauri 壳**
+`linux/src-tauri/` 组装 `AppState` 并在 `setup` 里建托盘与菜单；`commands.rs` 只做参数转换与调用 core；
+`tray.rs` 在实例状态变化时重建菜单；`native_host.rs` 实现 `--native-messaging` 模式
+（stdin/stdout 按 4 字节长度前缀帧读写，转发到运行时目录下的 unix socket
+`yak-browser-bridge-v1-<instance-id>`，对齐 macOS `BrowserEngineNativeHost` 的帧格式与 socket 命名）。
 
 - [ ] **Step 4: 验证**
-
-本机：`cargo test -p ytray-core --manifest-path linux/Cargo.toml`（新增 2 个用例通过）。
-壳层：在 CI 验证——推送到分支后确认 `.github/workflows/linux.yml` 的 `linux` job 绿色；该 job 需要执行 `cargo check -p ytray-app --manifest-path linux/Cargo.toml`（在 ubuntu-24.04 上才有 webkit2gtk-4.1）。在 `linux.yml` 的 system deps 之后追加这一步：
+本机：`cargo test -p ytray-core --manifest-path linux/Cargo.toml`（13a-1/13a-2 的用例全绿）。
+壳层：在 CI 验证——`.github/workflows/linux.yml` 的 `linux` job 需要执行
+`cargo check -p ytray-app --manifest-path linux/Cargo.toml`（在 ubuntu-24.04 上才有 webkit2gtk-4.1）。
+该 job 已安装 `libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev librsvg2-dev`，
+在 system deps 之后追加：
 
 ```yaml
       - name: Check the Tauri shell
@@ -1188,11 +1182,9 @@ Expected: 编译失败，`unresolved import super::desktop_entry_contents`。
 ```
 
 - [ ] **Step 5: 提交**
-
-```bash
-git add linux/core/src/autostart.rs linux/core/src/lib.rs linux/src-tauri .github/workflows/linux.yml
-git commit -m "feat(linux): add the tauri shell with tray autostart and native host"
-```
+13a-1：`feat(linux): manage the xdg autostart entry`；
+13a-2：`feat(linux): add the yak engine native messaging bridge`；
+13a-3：`feat(linux): add the tauri shell with tray autostart and native host`。
 
 ---
 
