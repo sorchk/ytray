@@ -21,16 +21,18 @@ Linux 端与 macOS / Windows 端共享同一份 MCP 工具契约文件 `contract
 
 **阶段划分**
 
-* **阶段一（本阶段，已交付）**：Rust 核心 + 两个 MCP 端点 + Tauri 壳 + React 前端 + CI 流水线。
+* **阶段一（已交付）**：Rust 核心 + 两个 MCP 端点 + Tauri 壳 + React 前端 + CI 流水线。
 * **阶段二（已实现，待 0.3.6 首次发布）**：发布流水线与签名（OSS `latest.json` 收录 Linux 资产、
-  AppImage 资产签名、应用内更新的端到端可用）的**代码已全部合入仓库** ——
+  AppImage 资产签名）的**代码已全部合入仓库** ——
   `script/prepare-release-assets.py` 与 `script/prepare-release-index.sh` 已产出并校验 Linux 的
   AppImage 与 deb 条目，`script/sign-appcasts.py` 已给 Linux 资产写 Ed25519 签名，
   `script/verify-release-cdn.sh` 已把 `linux` 纳入期望平台，`.github/workflows/release.yml`
-  已有 `linux` job。阶段一里应用内更新的**核心逻辑**
-  （清单校验、Ed25519 验签、SHA-256 校验、原子替换）已实现并有自动测试。官方安装包要等
+  已有 `linux` job。应用内更新的**核心逻辑**
+  （清单校验、Ed25519 验签、SHA-256 校验、下载、原子替换）已在 core 层实现并有自动测试，
+  但**应用侧尚未接线** —— 应用里只在托盘菜单提示新版本并引导到发布页，下载与替换没有接到任何
+  命令或界面，因此不存在「设置 → YTray 更新」这样的入口。官方安装包要等
   0.3.6 发布后才会出现在官网与 OSS 清单；在此之前线上清单还没有 Linux 资产，
-  所以真正下载安装一个更新暂时不可用。详见「已知限制」。
+  所以端到端地下载安装一个更新当前不可用。详见「已知限制」。
 
 ---
 
@@ -90,14 +92,14 @@ sudo dnf install -y gnome-shell-extension-appindicator
 
 安装包的获取方式见 [5.3 获取安装包](#53-获取安装包)。
 
-### 5.1 AppImage（推荐，支持应用内更新）
+### 5.1 AppImage（推荐）
 
 ```bash
 chmod +x YTray-<version>-linux-amd64.AppImage
 ./YTray-<version>-linux-amd64.AppImage
 ```
 
-AppImage 免安装，删掉文件即完成卸载，也是自更新面向的形态。
+AppImage 免安装，删掉文件即完成卸载，也是**未来**应用内自动更新面向的形态（当前需手动替换）。
 
 ### 5.2 deb
 
@@ -105,8 +107,9 @@ AppImage 免安装，删掉文件即完成卸载，也是自更新面向的形�
 sudo apt-get install -y ./YTray-<version>-linux-amd64.deb
 ```
 
-> **deb 安装不提供应用内更新。** 自更新只面向 AppImage；deb 安装的用户请通过系统包管理器
-> （apt / dnf）升级。
+> **deb 安装由系统包管理器接管，不提供应用内更新**；AppImage 当前也**尚未接入**应用内下载安装
+> （托盘菜单只提示新版本并引导到发布页），需要手动替换 AppImage 文件更新。deb 安装的用户请通过
+> 系统包管理器（apt / dnf）升级。
 
 ### 5.3 获取安装包
 
@@ -114,7 +117,7 @@ Linux 桌面版提供两种安装包，文件名里的 `<version>` 为版本号�
 
 | 安装包 | 文件名 |
 | --- | --- |
-| AppImage（推荐，支持应用内更新） | `YTray-<version>-linux-amd64.AppImage` |
+| AppImage（推荐） | `YTray-<version>-linux-amd64.AppImage` |
 | deb（由系统包管理器安装） | `YTray-<version>-linux-amd64.deb` |
 
 **官方安装包自 0.3.6 发布起提供**；在 0.3.6 发布之前，下面的清单与版本索引里还没有 Linux 资产。
@@ -124,7 +127,8 @@ Linux 桌面版提供两种安装包，文件名里的 `<version>` 为版本号�
 * [GitHub Releases](https://github.com/yaklang/ytray/releases/latest) —— 面向人的入口：版本号、
   发布说明与全部资产；
 * [发布清单 latest.json](https://aliyun-oss.yaklang.com/ytray/latest.json) —— **当前发布版本**的
-  机器可读索引：版本号与每个资产的下载地址、文件大小、SHA-256，应用内更新读的就是它；
+  机器可读索引：版本号与每个资产的下载地址、文件大小、SHA-256，**应用内更新（未来接线后）**
+  读的就是它；
 * [Yaklang OSS 版本索引 releases.json](https://aliyun-oss.yaklang.com/ytray/releases.json) ——
   **全部历史版本**的机器可读索引（根 README 也在用它）：逐个版本给出发布时间与该版本的资产清单，
   用于回溯旧版本；当前版本的资产地址以 `latest.json` 为准。
@@ -254,8 +258,9 @@ curl -s http://127.0.0.1:51373/mcp \
 
 ## 9. 已知限制
 
-下面每一条都是当前代码的**真实行为**，不是待办清单。标了「阶段二」的条目在 **0.3.6 发布
-（线上 `latest.json` 出现 Linux 资产）**前不会改变。
+下面每一条都是当前代码的**真实行为**，不是待办清单。与**发布 / 阶段二**相关的条目在 **0.3.6 发布
+（线上 `latest.json` 出现 Linux 资产）**前不会改变；关于应用内更新的条目不受这一约束，它说的是
+应用侧是否接线。
 
 ### 9.1 语义与行为
 
@@ -295,7 +300,8 @@ curl -s http://127.0.0.1:51373/mcp \
 12. **GNOME 桌面需要安装 AppIndicator 扩展**（如 `gnome-shell-extension-appindicator`）
     才有托盘图标。
 13. **仅 x86_64。** 阶段一没有覆盖 arm64。
-14. **deb 安装不提供应用内更新。** 自更新面向 AppImage；deb 走系统包管理器。
+14. **deb 安装由系统包管理器接管，不提供应用内更新。** AppImage 的应用内下载安装**尚未接线**，
+    当前需手动替换文件更新（见 9.5 第 22 条）。
 15. **开发机的 Rust 工具链限制。** 本机 `rustc` 是 1.100.1，而 `/usr/bin/rustdoc` 是 1.75，
     必须先 `export PATH="$RUSTUP_HOME/toolchains/stable-aarch64-unknown-linux-gnu/bin:$PATH"`，
     否则 doctest 阶段报 `-Z unstable-options flag must also be passed to enable the flag check-cfg`。
@@ -306,9 +312,11 @@ curl -s http://127.0.0.1:51373/mcp \
 
 17. 线上 `latest.json` 在 0.3.6 发布前**还没有 Linux 资产** —— 发布流水线已能产出并校验
     Linux 的 AppImage/deb 条目（`script/prepare-release-assets.py`、`script/prepare-release-index.sh`），
-    发布后生效。
+    发布后生效。其中清单的**必备项只有 `linux:amd64:appimage`**；`deb` 在白名单内
+    （`kind` 允许 `deb`），但**不是必备项**。
 18. `prepare-release-assets.py` / `sign-appcasts.py` **已支持** Linux 资产并写 `signature` 字段 →
-    **Linux 的应用内更新在 0.3.6 发布后**可用。
+    Linux 的应用内更新**需要两个前提**：应用侧接线下载/替换（**当前尚未接线**）+
+    0.3.6 发布后线上清单含 Linux 资产与签名。
 19. `verify-release-cdn.sh` **已把 `linux` 纳入期望平台**（`SUPPORTED_PLATFORMS`，
     发布流水线以 `EXPECTED_PLATFORMS` 传入）。
 
@@ -321,6 +329,9 @@ curl -s http://127.0.0.1:51373/mcp \
 
 21. **官方 Linux 安装包（AppImage / deb）自 0.3.6 发布起提供**；在此之前，
     官网下载区与 OSS `latest.json` 里没有 Linux 资产。
+22. **Linux 应用内更新尚未接线。** core 层已实现清单校验、Ed25519 验签、下载与原子替换，
+    但应用里**只在托盘菜单提示新版本并引导到发布页**，下载与替换没有接到任何命令或界面，
+    **不存在**「设置 → YTray 更新」入口；AppImage 需手动替换文件更新，deb 由系统包管理器接管。
 
 ---
 
@@ -335,7 +346,7 @@ curl -s http://127.0.0.1:51373/mcp \
 | 3 | 新建实例、独立 profile 与端口、代理生效、插件加载、可聚焦可停止并保留历史 | **本机自动测试（部分）** | core 层有测试；真机启停需要浏览器二进制与图形环境，需人工 |
 | 4 | `curl` 两个 MCP 端点 | **本机自动测试（部分）** | core 层有本地测试服务器用例（`initialize` / `ping` / `tools/list` / `tools/call`、Host/Origin 校验、Bearer 鉴权）；对**运行中实例**的真机 curl 需要先启动实例，需人工 |
 | 5 | 开机自启 | **本机自动测试（部分）** | core 层覆盖条目落盘、文件权限与三态；桌面环境实际行为（重启后托盘自动出现）需人工 |
-| 6 | 检查更新并完成 AppImage 自更新 | **本机自动测试（部分）** | core 层覆盖清单校验、Ed25519 验签、SHA-256 校验与替换（验签或校验失败必须中止并保留旧版本）；端到端需要线上清单含 Linux 资产 → **0.3.6 发布后**才可 |
+| 6 | 检查更新并完成 AppImage 自更新 | **本机自动测试（部分）** | core 层覆盖清单校验、Ed25519 验签、SHA-256 校验与替换（验签或校验失败必须中止并保留旧版本）；端到端**需要两个前提**：应用侧接线下载/替换（**当前尚未接线**）+ 0.3.6 发布后线上清单含 Linux 资产与签名 |
 | 7 | 三端 MCP 契约测试通过 | **CI 自动测试** | Linux 侧契约测试在 `cargo test -p ytray-core --test mcp_contract` 中；macOS / Windows 的用例随各自 CI 首次运行（见 9.1 第 9、10 条） |
 
 ---
