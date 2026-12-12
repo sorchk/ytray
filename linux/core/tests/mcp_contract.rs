@@ -103,6 +103,44 @@ fn assert_field_matches(contract_tools: &[Value], actual_tools: &[Value], field:
     }
 }
 
+/// The path of the Linux readme of the repository.
+///
+/// `CARGO_MANIFEST_DIR` is `linux/core`, so two levels up is the root of the
+/// repository.
+fn readme_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../linux/README.md")
+}
+
+/// The keywords the Linux readme has to mention.
+///
+/// The readme is the only place where the ports of the two endpoints, the
+/// tray, the autostart entry and the installation artefacts are written down
+/// for the users, so a keyword going missing is a documentation regression.
+const README_KEYWORDS: [&str; 5] = ["19222", "51373", "AppIndicator", "autostart", "AppImage"];
+
+/// The Linux readme has to document the constraints of the Linux build.
+#[test]
+fn the_readme_documents_the_linux_constraints() {
+    let path = readme_path();
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|error| {
+        panic!(
+            "the linux readme {} cannot be read: {error}. The readme documents the two mcp endpoints, the tray, the autostart entry and the installation.",
+            path.display()
+        )
+    });
+    let missing: Vec<&str> = README_KEYWORDS
+        .iter()
+        .copied()
+        .filter(|keyword| !text.contains(keyword))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "the linux readme {} does not mention {}",
+        path.display(),
+        missing.join(", ")
+    );
+}
+
 /// The tools the Linux instance endpoint publishes.
 fn linux_instance_tools() -> Vec<Value> {
     let tools = ytray_core::mcp::tools();
