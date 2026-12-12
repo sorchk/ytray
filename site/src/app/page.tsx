@@ -187,7 +187,7 @@ export default function Home() {
                   <div><dt>身份存储</dt><dd>每实例独立用户目录，停止后可恢复</dd></div>
                   <div><dt>调试服务</dt><dd>仅绑定 127.0.0.1，端口占用自动避让</dd></div>
                   <div><dt>网络路径</dt><dd>无代理与 HTTP 代理显式分开</dd></div>
-                  <div><dt>插件边界</dt><dd>manifest 校验，本地目录与内置 Yakit Browser Agent</dd></div>
+                  <div><dt>插件边界</dt><dd>manifest 校验，本地目录与用户安装的插件；Windows / macOS 另内置 Yakit Browser Agent</dd></div>
                   <div><dt>开机启动</dt><dd>只驻留托盘，不自动打开浏览器</dd></div>
                   <div><dt>数据策略</dt><dd>浏览器配置、Cookie 与代理凭据不上传</dd></div>
                 </dl>
