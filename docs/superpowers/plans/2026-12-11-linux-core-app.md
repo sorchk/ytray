@@ -1341,6 +1341,23 @@ git commit -m "feat(linux): verify and apply signed appimage updates"
 - [ ] **Step 4: 运行检查确认通过** —— `npm run typecheck && npm run build`。
 - [ ] **Step 5: 提交** —— `git commit -m "feat(linux): add the proxy and settings pages"`
 
+#### Task 15d: 扩展 Linux CI（前端构建 + Tauri 壳编译 + 壳测试）
+
+> **为什么需要**：Tauri 壳（`linux/src-tauri`）在开发机上**编译不了**（缺 `webkit2gtk-4.1`）→ CI 是唯一能验证壳代码的场所；
+> 前端此前也没有任何 CI 覆盖。
+
+**Files:** Modify `.github/workflows/linux.yml`（只此一个文件）。
+
+- [ ] **Step 1: 写失败检查** —— 现有 job 只有 `cargo test -p ytray-core`；把期望的 CI 步骤写进任务说明。
+- [ ] **Step 2: 运行检查确认失败** —— `python3 -c "import yaml; ..."` 解析当前 YAML，确认缺少 node/前端/壳构建步骤。
+- [ ] **Step 3: 实现** —— 在 `Run core tests` 之后追加：
+  `actions/setup-node@v4`（`node-version: '22'`、`cache: npm`、`cache-dependency-path: linux/package-lock.json`）
+  → `npm ci && npm run build`（`working-directory: linux`）→ `cargo build -p ytray-app` → `cargo test -p ytray-app`；
+  并建议追加 workspace 级 `cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo fmt --check`
+  （追加前必须本地自检干净）。
+- [ ] **Step 4: 运行检查确认通过** —— YAML 解析通过 + 本地 clippy/fmt 干净。
+- [ ] **Step 5: 提交** —— `git commit -m "ci(linux): build the front end and the desktop shell"`
+
 ---
 
 ### Task 16: 端到端验收与文档
