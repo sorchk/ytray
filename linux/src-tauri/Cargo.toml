@@ -4,5 +4,27 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+description = "YTray, a browser manager for Linux"
+
+# The library holds the whole application, so that the binary is a thin
+# entry point and the code can be tested without a display server.
+[lib]
+name = "ytray_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ytray"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
 
 [dependencies]
+# `tray-icon` brings the tray icon of the system tray, `image-png` the
+# `Image::from_bytes` that reads the icon of the application.
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+ytray-core = { path = "../core" }

@@ -11,6 +11,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev librsvg2-dev build-essential pkg-config curl file
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev librsvg2-dev libssl-dev build-essential pkg-config curl file
       - name: Run core tests
         run: cargo test -p ytray-core --manifest-path linux/Cargo.toml
+      - name: Check the desktop shell
+        run: cargo check -p ytray-app --manifest-path linux/Cargo.toml

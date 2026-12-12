@@ -22,7 +22,7 @@ export interface InstanceInfo {
   runtimeKind: string;
   runtimeSource: string;
   mode: string;
-  processId: number | null;
+  processID: number | null;
   debugPort: number;
   profilePath: string;
   startURL: string;

@@ -64,6 +64,9 @@ windows/development/FodyWeavers.xsd
 target/
 .cargo-home/
 
+# The schemas that the tauri build generates
+linux/src-tauri/gen/
+
 # npm 缓存（~/.npm 只读，Linux 前端用仓库内的缓存目录）
 .npm-cache/
 linux/.npm-cache/
